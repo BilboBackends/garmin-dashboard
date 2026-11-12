@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+# Never commit credentials or health data, even if they end up in here by accident.
+*api-key*
+*.db
+*.fit
+*.zip
+probe.json
