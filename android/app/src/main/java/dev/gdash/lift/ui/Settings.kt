@@ -65,7 +65,9 @@ fun SettingsScreen(onBack: () -> Unit) {
         ) {
             Card {
                 Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                    Text("Weight units", style = MaterialTheme.typography.titleSmall)
+                    Text("Default weight unit", style = MaterialTheme.typography.titleSmall)
+                    Text("Each exercise can use its own unit: tap lb / kg on it in a workout. Lat pulldown and ab crunch start in kg.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row {
                         Units.entries.forEach { u ->
                             FilterChip(selected = units == u, onClick = { Repo.setUnits(u) }, label = { Text(u.label) })

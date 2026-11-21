@@ -65,7 +65,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.gdash.lift.DEFAULT_UNITS
 import dev.gdash.lift.Exercise
+import dev.gdash.lift.displayUnit
+import dev.gdash.lift.liftUnit
 import dev.gdash.lift.LiftSet
 import dev.gdash.lift.Repo
 import dev.gdash.lift.SyncWorker
@@ -90,8 +93,10 @@ class EditSet(weight: String, reps: String) {
     var reps by mutableStateOf(reps)
 }
 
-class EditExercise(name: String, sets: List<EditSet>) {
+class EditExercise(name: String, sets: List<EditSet>, unit: Units) {
     var name by mutableStateOf(name)
+    /** Unit of the numbers in the weight boxes. Switching it keeps the numbers (it says what they mean). */
+    var unit by mutableStateOf(unit)
     val sets = mutableStateListOf<EditSet>().apply { addAll(sets) }
 }
 
@@ -106,7 +111,8 @@ class EditState(val uuid: String?, date: LocalDate, val startedAt: Long) {
     fun load(list: List<Exercise>, units: Units) {
         exercises.clear()
         list.forEach { e ->
-            exercises.add(EditExercise(e.name, e.sets.map { s -> EditSet(units.format(s.weightKg), s.reps?.toString() ?: "") }))
+            val u = e.displayUnit(units)
+            exercises.add(EditExercise(e.name, e.sets.map { s -> EditSet(u.format(s.weightKg), s.reps?.toString() ?: "") }, u))
         }
     }
 
@@ -119,7 +125,7 @@ class EditState(val uuid: String?, date: LocalDate, val startedAt: Long) {
         put("notes", notes)
         put("exercises", JSONArray().apply {
             exercises.forEach { e ->
-                put(JSONObject().put("name", e.name).put("sets", JSONArray().apply {
+                put(JSONObject().put("name", e.name).put("unit", e.unit.label).put("sets", JSONArray().apply {
                     e.sets.forEach { s -> put(JSONObject().put("w", s.weight).put("r", s.reps)) }
                 }))
             }
@@ -137,13 +143,13 @@ class EditState(val uuid: String?, date: LocalDate, val startedAt: Long) {
                 if (s.weight.isBlank() && s.reps.isBlank()) continue
                 val w = s.weight.replace(',', '.').toDoubleOrNull() ?: if (s.weight.isBlank()) 0.0 else return null to "${name.ifEmpty { "An exercise" }}: '${s.weight}' is not a weight."
                 val r = s.reps.toDoubleOrNull()?.roundToInt() ?: if (s.reps.isBlank()) 0 else return null to "${name.ifEmpty { "An exercise" }}: '${s.reps}' is not a number of reps."
-                val kg = units.toKg(w)
+                val kg = e.unit.toKg(w)
                 if (kg !in 0.0..1000.0 || r !in 0..100) return null to "$name: weight must be 0-1000 kg and reps 0-100."
                 sets.add(LiftSet((kg * 1000).roundToInt() / 1000.0, r))
             }
             if (sets.isEmpty()) continue
             if (name.isEmpty()) return null to "Every exercise needs a name."
-            out.add(Exercise(name.take(60), sets))
+            out.add(Exercise(name.take(60), sets, e.unit))
         }
         if (out.isEmpty()) return null to "Enter at least one set with reps."
         val mins = duration.toDoubleOrNull()
@@ -156,7 +162,7 @@ class EditState(val uuid: String?, date: LocalDate, val startedAt: Long) {
     }
 
     companion object {
-        fun fromDraft(o: JSONObject): EditState {
+        fun fromDraft(o: JSONObject, units: Units): EditState {
             val s = EditState(o.optString("uuid").ifEmpty { null }, LocalDate.parse(o.getString("date")), o.optLong("started_at", System.currentTimeMillis()))
             s.rpe = o.optDouble("rpe", 0.0).toFloat()
             s.duration = o.optString("duration", "")
@@ -167,7 +173,7 @@ class EditState(val uuid: String?, date: LocalDate, val startedAt: Long) {
                 val sets = e.optJSONArray("sets") ?: JSONArray()
                 s.exercises.add(EditExercise(e.optString("name"), (0 until sets.length()).map { j ->
                     sets.getJSONObject(j).let { EditSet(it.optString("w"), it.optString("r")) }
-                }))
+                }, Units.parse(e.optString("unit")) ?: DEFAULT_UNITS[e.optString("name")] ?: units))
             }
             s.dirty = true
             return s
@@ -186,7 +192,7 @@ fun EditorScreen(uuid: String?, startDate: LocalDate, onDone: () -> Unit) {
     val existing = remember(uuid) { uuid?.let { Repo.get(it) } }
     val state = remember(uuid) {
         val draft = Repo.loadDraft()
-        if (draft != null && draft.optString("uuid") == (uuid ?: "")) EditState.fromDraft(draft)
+        if (draft != null && draft.optString("uuid") == (uuid ?: "")) EditState.fromDraft(draft, units)
         else EditState(uuid, existing?.date ?: startDate, System.currentTimeMillis()).apply {
             if (existing != null) {
                 load(existing.exercises, units)
@@ -259,7 +265,7 @@ fun EditorScreen(uuid: String?, startDate: LocalDate, onDone: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             itemsIndexed(state.exercises, key = { i, e -> "${i}-${System.identityHashCode(e)}" }) { i, ex ->
-                ExerciseCard(ex, units, onRename = { addExercise = i }, onRemove = { state.exercises.removeAt(i); touch() }, touch = touch)
+                ExerciseCard(ex, onRename = { addExercise = i }, onRemove = { state.exercises.removeAt(i); touch() }, touch = touch)
             }
             item {
                 OutlinedButton(onClick = { addExercise = -1 }, modifier = Modifier.fillMaxWidth()) { Text("+ Add exercise") }
@@ -330,11 +336,13 @@ fun EditorScreen(uuid: String?, startDate: LocalDate, onDone: () -> Unit) {
             initial = if (idx >= 0) state.exercises[idx].name else "",
             onDismiss = { addExercise = null },
             onPick = { name ->
-                if (idx >= 0) state.exercises[idx].name = name
+                val history = Repo.snapshot()
+                val u = liftUnit(history, name, units)
+                if (idx >= 0) state.exercises[idx].let { it.name = name; it.unit = u }
                 else {
-                    val last = Repo.snapshot().filter { !it.deleted }.sortedBy { it.date }.flatMap { it.exercises }.lastOrNull { it.name == name }
-                    state.exercises.add(EditExercise(name, last?.sets?.map { EditSet(units.format(it.weightKg), it.reps?.toString() ?: "") }
-                        ?: List(3) { EditSet("", "") }))
+                    val last = history.filter { !it.deleted }.sortedBy { it.date }.flatMap { it.exercises }.lastOrNull { it.name == name }
+                    state.exercises.add(EditExercise(name, last?.sets?.map { EditSet(u.format(it.weightKg), it.reps?.toString() ?: "") }
+                        ?: List(3) { EditSet("", "") }, u))
                 }
                 touch()
                 addExercise = null
@@ -344,7 +352,7 @@ fun EditorScreen(uuid: String?, startDate: LocalDate, onDone: () -> Unit) {
 }
 
 @Composable
-private fun ExerciseCard(ex: EditExercise, units: Units, onRename: () -> Unit, onRemove: () -> Unit, touch: () -> Unit) {
+private fun ExerciseCard(ex: EditExercise, onRename: () -> Unit, onRemove: () -> Unit, touch: () -> Unit) {
     Card {
         Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -354,13 +362,26 @@ private fun ExerciseCard(ex: EditExercise, units: Units, onRename: () -> Unit, o
             }
             Row(Modifier.padding(end = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                 Spacer(Modifier.width(26.dp))
-                Text("Weight (${units.label})", Modifier.weight(1.25f), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
+                Row(Modifier.weight(1.25f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Weight", style = MaterialTheme.typography.labelSmall)
+                    Spacer(Modifier.width(6.dp))
+                    // Tap to switch this exercise between lb and kg (e.g. a machine with a kg stack).
+                    Units.entries.forEach { u ->
+                        val on = ex.unit == u
+                        Surface(shape = RoundedCornerShape(6.dp), color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.padding(horizontal = 2.dp).clickable { if (!on) { ex.unit = u; touch() } }) {
+                            Text(u.label, Modifier.padding(horizontal = 10.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium,
+                                color = if (on) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
                 Text("Reps", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center)
             }
             ex.sets.forEachIndexed { si, s ->
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
                     Text("${si + 1}", Modifier.width(26.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Stepper(s.weight, { s.weight = it; touch() }, units.step, decimals = true, Modifier.weight(1.25f))
+                    Stepper(s.weight, { s.weight = it; touch() }, ex.unit.step, decimals = true, Modifier.weight(1.25f))
                     Stepper(s.reps, { s.reps = it; touch() }, 1.0, decimals = false, Modifier.weight(1f))
                     IconButton(onClick = { ex.sets.removeAt(si); touch() }, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Default.Close, contentDescription = "Remove set ${si + 1}", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -95,7 +95,12 @@ not already running. Close that window to stop the server.
   marks the home network Private and opens ports 8766 and 5353 on Private
   networks only. Code: `gdash/phone.py`, merge logic in `gdash/strength.py`.
   Build: `cd android; .\gradlew assembleRelease` with JDK 17 and the Android
-  SDK (`android\local.properties` points at it).
+  SDK (`android\local.properties` points at it). The build output goes to
+  `%LOCALAPPDATA%\GarminDash-build`, outside OneDrive, whose syncing locks files
+  mid-build.
+- **Per-exercise units**: weights are stored in kg, but each exercise remembers
+  the unit it is entered in (lb / kg switch on the exercise in the app and the
+  dashboard form). Lat pulldown and ab crunch default to kg.
 
 The plan and experiments are stored as `plan.json` and `experiments.json`, and
 the weather cache as `weather.json`, all in the data folder.

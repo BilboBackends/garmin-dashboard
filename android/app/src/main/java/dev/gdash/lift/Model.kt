@@ -11,7 +11,8 @@ const val KG_PER_LB = 0.45359237
 
 data class LiftSet(val weightKg: Double?, val reps: Int?)
 
-data class Exercise(val name: String, val sets: List<LiftSet>)
+/** [unit] is the unit this exercise was entered in (null = the app setting). Weights are always kg. */
+data class Exercise(val name: String, val sets: List<LiftSet>, val unit: Units? = null)
 
 /** One training session. Same fields as the dashboard's strength.json, plus local sync state. */
 data class Workout(
@@ -43,6 +44,7 @@ data class Workout(
             exercises.forEach { e ->
                 put(JSONObject().apply {
                     put("name", e.name)
+                    e.unit?.let { put("unit", it.label) }
                     put("sets", JSONArray().apply {
                         e.sets.forEach { s ->
                             put(JSONObject().apply {
@@ -79,7 +81,7 @@ data class Workout(
                     Exercise(e.getString("name"), (0 until sets.length()).map { j ->
                         val s = sets.getJSONObject(j)
                         LiftSet(s.optDoubleOrNull("weight_kg"), s.optIntOrNull("reps"))
-                    })
+                    }, Units.parse(e.optString("unit")))
                 },
                 rpe = o.optDoubleOrNull("rpe"),
                 durationMin = o.optDoubleOrNull("duration_min"),
@@ -116,6 +118,16 @@ val DEFAULT_ROUTINES: Map<DayOfWeek, List<String>> = mapOf(
 )
 val PLANNED_DAYS = DEFAULT_ROUTINES.keys
 
+/** Exercises entered in kg unless changed (this gym's cable machines). Same as DEFAULT_UNITS on the PC. */
+val DEFAULT_UNITS: Map<String, Units> = mapOf("Lat pulldown" to Units.KG, "Ab crunch" to Units.KG)
+
+/** The unit [name] was last entered in, else its default, else the app setting. */
+fun liftUnit(history: List<Workout>, name: String, global: Units): Units =
+    history.filter { !it.deleted }.sortedBy { it.date }.flatMap { it.exercises }.lastOrNull { it.name == name && it.unit != null }?.unit
+        ?: DEFAULT_UNITS[name] ?: global
+
+fun Exercise.displayUnit(global: Units): Units = unit ?: DEFAULT_UNITS[name] ?: global
+
 /** Estimated one-rep max (Epley) for sets of 1-12 reps. */
 fun e1rm(weightKg: Double?, reps: Int?): Double? {
     if (weightKg == null || weightKg <= 0 || reps == null || reps !in 1..12) return null
@@ -136,7 +148,9 @@ fun template(history: List<Workout>, day: LocalDate): List<Exercise> {
         ?: DEFAULT_ROUTINES[day.dayOfWeek] ?: DEFAULT_ROUTINES.getValue(DayOfWeek.THURSDAY)
     val lastSets = mutableMapOf<String, List<LiftSet>>()
     past.forEach { w -> w.exercises.forEach { lastSets[it.name] = it.sets } }
-    return names.map { n -> Exercise(n, lastSets[n] ?: List(3) { LiftSet(null, null) }) }
+    val units = DEFAULT_UNITS.toMutableMap()
+    past.forEach { w -> w.exercises.forEach { e -> e.unit?.let { units[e.name] = it } } }
+    return names.map { n -> Exercise(n, lastSets[n] ?: List(3) { LiftSet(null, null) }, units[n]) }
 }
 
 // ---- units ----
@@ -148,6 +162,10 @@ enum class Units(val label: String, val step: Double) {
     fun toKg(v: Double): Double = if (this == KG) v else v * KG_PER_LB
 
     /** Display value rounded to 0.5 lb or 0.25 kg, without trailing zeros. */
+    companion object {
+        fun parse(s: String?): Units? = entries.firstOrNull { it.label == s }
+    }
+
     fun format(kg: Double?): String {
         if (kg == null) return ""
         val q = if (this == KG) 0.25 else 0.5
@@ -160,6 +178,7 @@ fun Workout.summary(units: Units): String = exercises.joinToString(" · ") { e -
     val top = e.sets.maxByOrNull { it.weightKg ?: 0.0 }
     val reps = e.sets.mapNotNull { it.reps }
     val repTxt = if (reps.isNotEmpty() && reps.all { it == reps[0] }) "${e.sets.size}×${reps[0]}" else "${e.sets.size} sets"
-    val w = top?.weightKg?.takeIf { it > 0 }?.let { " @ ${units.format(it)}" } ?: ""
+    val u = e.displayUnit(units)
+    val w = top?.weightKg?.takeIf { it > 0 }?.let { " @ ${u.format(it)} ${u.label}" } ?: ""
     "${e.name} $repTxt$w"
 }

@@ -290,6 +290,23 @@ def test_strength_log_and_interplay() -> None:
 
 
 # ---------------------------------------------------------------------------
+def test_per_exercise_units() -> None:
+    data = {"workouts": []}
+    t = {e["name"]: e["unit"] for e in strength.template(data, 3)}
+    assert t["Lat pulldown"] == "kg" and t["Ab crunch"] == "kg" and t["Squat"] is None
+    w = strength.upsert(data, {"date": "2026-03-05", "exercises": [
+        {"name": "Squat", "unit": "kg", "sets": [{"weight_kg": 60, "reps": 5}]},
+        {"name": "Lat pulldown", "unit": "lb", "sets": [{"weight_kg": 40, "reps": 10}]},
+        {"name": "Bench press", "unit": "stone", "sets": [{"weight_kg": 50, "reps": 5}]}]})
+    assert [e.get("unit") for e in w["exercises"]] == ["kg", "lb", None]
+    t = {e["name"]: e["unit"] for e in strength.template(data, 3)}
+    assert t["Squat"] == "kg" and t["Lat pulldown"] == "lb"          # the last choice carries forward
+    assert strength.lift_units(data)["Ab crunch"] == "kg"
+    res = strength.merge(data, [], 0)
+    assert res["changes"][0]["exercises"][0]["unit"] == "kg"          # phones get the unit back
+    print("per-exercise units ok")
+
+
 def test_phone_sync_and_pairing() -> None:
     import json as _json
     import urllib.error
@@ -379,5 +396,6 @@ if __name__ == "__main__":
     test_experiment_evaluation()
     test_weekly_plan()
     test_strength_log_and_interplay()
+    test_per_exercise_units()
     test_phone_sync_and_pairing()
     print("all checks passed")

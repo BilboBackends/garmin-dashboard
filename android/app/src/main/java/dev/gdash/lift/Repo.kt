@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Local store. Every workout lives in workouts.json in the app's private files, including
@@ -44,9 +45,35 @@ object Repo {
             (0 until arr.length()).map { Workout.fromJson(arr.getJSONObject(it)) }
         }.getOrDefault(emptyList())
         _units.value = if (prefs.getString("units", "lb") == "kg") Units.KG else Units.LB
+        migrateUnits()
         _status.value = SyncStatus.fromPrefs(prefs)
         publish()
         ready = true
+    }
+
+    /**
+     * One-time fix when per-exercise units arrived: lat pulldown and ab crunch had been typed in kg
+     * (what the machines show) but saved as the app-wide unit. Re-read those numbers as kg and queue
+     * the corrected workouts for the PC.
+     */
+    private fun migrateUnits() {
+        if (prefs.getBoolean("units_v2", false)) return
+        val now = System.currentTimeMillis()
+        all = all.map { w ->
+            if (w.deleted || w.exercises.none { it.unit == null && DEFAULT_UNITS[it.name] != null }) return@map w
+            w.copy(
+                exercises = w.exercises.map { e ->
+                    val u = DEFAULT_UNITS[e.name]
+                    if (e.unit != null || u == null) e
+                    else e.copy(unit = u, sets = e.sets.map { s ->
+                        s.copy(weightKg = s.weightKg?.let { kg -> (u.toKg(_units.value.fromKg(kg)) * 1000).roundToInt() / 1000.0 })
+                    })
+                },
+                updatedAt = maxOf(now, w.updatedAt + 1), pending = true, error = null,
+            )
+        }
+        persist()
+        prefs.edit().putBoolean("units_v2", true).apply()
     }
 
     private fun publish() {

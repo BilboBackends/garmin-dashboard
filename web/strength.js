@@ -4,9 +4,12 @@
 const KG_PER_LB = 0.45359237;
 const wu = () => (state.km ? "kg" : "lb");
 const toW = (kg) => (kg == null ? null : state.km ? kg : kg / KG_PER_LB);
-const fromW = (x) => (x === "" || x == null || isNaN(Number(x)) ? null : state.km ? Number(x) : Number(x) * KG_PER_LB);
 /** Weight for display: nearest 0.5 lb or 0.25 kg, without trailing zeros. */
 const fmtW = (kg) => { if (kg == null) return "–"; const v = toW(kg), step = state.km ? 0.25 : 0.5; return String(+(Math.round(v / step) * step).toFixed(2)); };
+// Per-exercise units: each lift can be shown and typed in its own unit (cable machines in kg, say).
+const toU = (kg, u) => (kg == null ? null : u === "kg" ? kg : kg / KG_PER_LB);
+const fromU = (x, u) => (x === "" || x == null || isNaN(Number(x)) ? null : u === "kg" ? Number(x) : Number(x) * KG_PER_LB);
+const fmtU = (kg, u) => { if (kg == null) return "–"; const step = u === "kg" ? 0.25 : 0.5; return String(+(Math.round(toU(kg, u) / step) * step).toFixed(2)); };
 const REGION_NAMES = { lower: "Legs (squat, deadlift)", push: "Push (bench)", pull: "Pull (pulldown)", core: "Core", other: "Other" };
 const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const weekdayOf = (iso) => (new Date(iso + "T12:00:00").getDay() + 6) % 7;   // Monday = 0
@@ -23,6 +26,7 @@ async function viewStrength(root) {
 
 function drawStrength(root, S, t) {
   const today = DATA.meta.today, U = wu();
+  const liftU = (name, own) => own || S.lift_units[name] || U;
   const formBox = h("div");
   const openForm = (w) => { formBox.replaceChildren(); workoutForm(formBox, S, w); formBox.scrollIntoView({ behavior: "smooth", block: "start" }); };
   root.append(h("div", { class: "detail-head" }, h("h2", null, "Strength training"),
@@ -58,7 +62,8 @@ function drawStrength(root, S, t) {
   tile(k, { label: "Last 4 weeks", value: String(C.last4_sessions), unit: `of ${C.last4_weeks * 3 || 12}`, sub: C.full_weeks ? `${C.weeks_with_3} of ${C.full_weeks} full weeks with all three` : "first full week in progress" });
   S.lifts.filter((l) => l.region !== "core").slice(0, 4).forEach((l) => {
     const cur = l.current_kg ?? l.best_kg, ch = l.current_kg && l.eight_weeks_ago_kg ? (l.current_kg / l.eight_weeks_ago_kg - 1) * 100 : null;
-    tile(k, { label: `${l.name}, estimated 1RM`, value: fmtW(cur), unit: U, delta: ch == null ? null : `${Math.abs(ch).toFixed(1)}% in 8 weeks`, dir: ch == null || Math.abs(ch) < 0.5 ? null : ch > 0 ? "up" : "down", goodDir: "up", sub: ch == null ? (l.current_kg ? `best ${fmtW(l.best_kg)} ${U}` : `last done ${fmtDate(l.last_date)}`) : null });
+    const lu = liftU(l.name);
+    tile(k, { label: `${l.name}, estimated 1RM`, value: fmtU(cur, lu), unit: lu, delta: ch == null ? null : `${Math.abs(ch).toFixed(1)}% in 8 weeks`, dir: ch == null || Math.abs(ch) < 0.5 ? null : ch > 0 ? "up" : "down", goodDir: "up", sub: ch == null ? (l.current_kg ? `best ${fmtU(l.best_kg, lu)} ${lu}` : `last done ${fmtDate(l.last_date)}`) : null });
   });
 
   // ---------- progress ----------
@@ -96,7 +101,7 @@ function drawStrength(root, S, t) {
   g = h("div", { class: "grid g2" }); root.append(g);
   {
     const c = card(g, { title: "Recent workouts", sub: "Click a row to edit or delete it." });
-    const desc = (w) => w.summary.map((e) => `${e.name} ${e.sets}×${Math.round(e.reps / e.sets)}${e.top_kg ? ` @ ${fmtW(e.top_kg)}` : ""}`).join(", ");
+    const desc = (w) => w.summary.map((e) => `${e.name} ${e.sets}×${Math.round(e.reps / e.sets)}${e.top_kg ? ` @ ${fmtU(e.top_kg, liftU(e.name, e.unit))} ${liftU(e.name, e.unit)}` : ""}`).join(", ");
     c.el.append(simpleTable(["Date", "Exercises (sets × reps @ top weight)", `Volume (${U})`, "Effort"],
       S.workouts.slice(0, 40).map((w) => ({ onclick: () => openForm(w), cells: [fmtDate(w.date), desc(w), Math.round(toW(w.tonnage_kg)).toLocaleString(), w.rpe ? `${num(w.rpe, 0)}/10` : null] })), { left: 2, maxHeight: 420 }));
     c.finish();
@@ -104,8 +109,8 @@ function drawStrength(root, S, t) {
   {
     const c = card(g, { title: "Personal records", sub: "Sessions that beat a lift's previous best estimated 1RM." });
     if (!S.prs.length) c.el.append(h("div", { class: "empty" }, "None yet: records start from your second session of each lift."));
-    else c.el.append(simpleTable(["Date", "Lift", "Best set", `Estimated 1RM (${U})`, "Previous best"],
-      S.prs.map((p) => ({ cells: [fmtDate(p.date), p.exercise, `${fmtW(p.top_kg)} × ${p.top_reps}`, fmtW(p.e1rm_kg), fmtW(p.previous_kg)] })), { left: 2 }));
+    else c.el.append(simpleTable(["Date", "Lift", "Best set", "Estimated 1RM", "Previous best"],
+      S.prs.map((p) => { const u = liftU(p.exercise); return { cells: [fmtDate(p.date), p.exercise, `${fmtU(p.top_kg, u)} ${u} × ${p.top_reps}`, `${fmtU(p.e1rm_kg, u)} ${u}`, `${fmtU(p.previous_kg, u)} ${u}`] }; }), { left: 2 }));
     c.finish();
   }
   root.append(h("p", { class: "note" }, "Your workouts are kept in strength.json in the data folder (%LOCALAPPDATA%\\GarminDash), which is not backed up by OneDrive. Unlike your Garmin data they cannot be downloaded again, so use Export CSV now and then for a backup."));
@@ -130,10 +135,11 @@ const STRENGTH_MIN = 6;
 // ---------- workout form ----------
 function workoutForm(box, S, existing) {
   const U = wu(), today = DATA.meta.today;
-  const fromTemplate = (iso) => S.templates[weekdayOf(iso)].map((e) => ({ name: e.name, sets: e.sets.map((s) => ({ w: s.weight_kg == null ? "" : fmtW(s.weight_kg), reps: s.reps ?? "" })) }));
+  const unitOf = (e) => e.unit || S.lift_units[e.name] || U;
+  const fromTemplate = (iso) => S.templates[weekdayOf(iso)].map((e) => { const u = unitOf(e); return { name: e.name, unit: u, sets: e.sets.map((s) => ({ w: s.weight_kg == null ? "" : fmtU(s.weight_kg, u), reps: s.reps ?? "" })) }; });
   const m = existing
     ? { id: existing.id, date: existing.date, rpe: existing.rpe ?? "", duration: existing.duration_min ?? "", notes: existing.notes || "",
-        exercises: existing.exercises.map((e) => ({ name: e.name, sets: e.sets.map((s) => ({ w: fmtW(s.weight_kg), reps: s.reps })) })) }
+        exercises: existing.exercises.map((e) => { const u = unitOf(e); return { name: e.name, unit: u, sets: e.sets.map((s) => ({ w: fmtU(s.weight_kg, u), reps: s.reps })) }; }) }
     : { date: today, rpe: "", duration: "", notes: "", exercises: fromTemplate(today) };
   let dirty = false;
   const err = h("p", { class: "note", role: "alert" });
@@ -161,21 +167,26 @@ function workoutForm(box, S, existing) {
       const nameIn = h("input", { class: "text ex-name", list: listId, "aria-label": "Exercise name", maxlength: 60 });
       nameIn.value = ex.name;
       nameIn.addEventListener("input", () => { ex.name = nameIn.value; dirty = true; });
+      // Switching unit keeps the numbers: it says what the machine's numbers mean.
+      const unitSel = h("select", { class: "text", style: "width:auto", "aria-label": `${ex.name || "Exercise"} weight unit` },
+        ["lb", "kg"].map((u) => h("option", { value: u }, u)));
+      unitSel.value = ex.unit;
+      unitSel.addEventListener("change", () => { ex.unit = unitSel.value; dirty = true; draw(); });
       const rows = ex.sets.map((s, si) => h("tr", null,
         h("td", { class: "l" }, `Set ${si + 1}`),
-        h("td", null, numIn(s, "w", { min: 0, max: 2000, step: state.km ? 0.25 : 0.5, "aria-label": `${ex.name} set ${si + 1} weight (${U})` })),
+        h("td", null, numIn(s, "w", { min: 0, max: 2000, step: ex.unit === "kg" ? 0.25 : 0.5, "aria-label": `${ex.name} set ${si + 1} weight (${ex.unit})` })),
         h("td", null, numIn(s, "reps", { min: 0, max: 100, step: 1, "aria-label": `${ex.name} set ${si + 1} reps` })),
         h("td", null, h("button", { class: "link", type: "button", "aria-label": `Remove set ${si + 1}`, onclick: () => { ex.sets.splice(si, 1); dirty = true; draw(); } }, "Remove"))));
       body.append(h("div", { class: "ex-block" },
-        h("div", { class: "row-btns" }, nameIn, h("button", { class: "link", type: "button", onclick: () => { m.exercises.splice(ei, 1); dirty = true; draw(); } }, "Remove exercise")),
-        h("table", { class: "sets" }, h("thead", null, h("tr", null, h("th", { class: "l" }, ""), h("th", null, `Weight (${U})`), h("th", null, "Reps"), h("th", null, ""))), h("tbody", null, rows)),
+        h("div", { class: "row-btns" }, nameIn, unitSel, h("button", { class: "link", type: "button", onclick: () => { m.exercises.splice(ei, 1); dirty = true; draw(); } }, "Remove exercise")),
+        h("table", { class: "sets" }, h("thead", null, h("tr", null, h("th", { class: "l" }, ""), h("th", null, `Weight (${ex.unit})`), h("th", null, "Reps"), h("th", null, ""))), h("tbody", null, rows)),
         h("button", { class: "link", type: "button", onclick: () => { const last = ex.sets[ex.sets.length - 1]; ex.sets.push(last ? { ...last } : { w: "", reps: "" }); dirty = true; draw(); } }, "+ Add set")));
     });
     const notes = h("textarea", { class: "text", rows: 2, maxlength: 500, id: "wf-notes", placeholder: "Anything worth remembering: felt heavy, new grip, skipped a set…" });
     notes.value = m.notes;
     notes.addEventListener("input", () => { m.notes = notes.value; });
     body.append(h("div", { class: "row-btns", style: "margin-top:10px" },
-      h("button", { class: "btn", type: "button", onclick: () => { m.exercises.push({ name: "", sets: [{ w: "", reps: "" }, { w: "", reps: "" }, { w: "", reps: "" }] }); dirty = true; draw(); } }, "+ Add exercise")),
+      h("button", { class: "btn", type: "button", onclick: () => { m.exercises.push({ name: "", unit: U, sets: [{ w: "", reps: "" }, { w: "", reps: "" }, { w: "", reps: "" }] }); dirty = true; draw(); } }, "+ Add exercise")),
     h("label", { class: "field", for: "wf-notes", style: "margin-top:10px" }, h("span", null, "Notes"), notes));
   }
   draw();
@@ -183,7 +194,7 @@ function workoutForm(box, S, existing) {
     h("button", { class: "btn primary", type: "button", onclick: async () => {
       err.textContent = "";
       const workout = { id: m.id, date: m.date, rpe: m.rpe, duration_min: m.duration, notes: m.notes,
-        exercises: m.exercises.map((e) => ({ name: e.name, sets: e.sets.map((s) => ({ weight_kg: fromW(s.w), reps: s.reps === "" ? null : Number(s.reps) })) })) };
+        exercises: m.exercises.map((e) => ({ name: e.name, unit: e.unit, sets: e.sets.map((s) => ({ weight_kg: fromU(s.w, e.unit), reps: s.reps === "" ? null : Number(s.reps) })) })) };
       try { await postJSON("/api/strength", { action: "save", workout }); render(); window.scrollTo(0, 0); }
       catch (e) { err.textContent = e.message; }
     } }, existing ? "Save changes" : "Save workout"),

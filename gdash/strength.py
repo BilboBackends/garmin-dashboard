@@ -28,6 +28,10 @@ DEFAULT_ROUTINES = {1: ["Deadlift", "Bench press", "Lat pulldown", "Ab crunch"],
                     3: ["Squat", "Bench press", "Lat pulldown", "Ab crunch"],
                     5: ["Squat", "Bench press", "Lat pulldown", "Ab crunch"]}
 PLANNED_DAYS = (1, 3, 5)
+# Unit each exercise is entered in when nothing else says so (this gym's cable machines are in kg).
+# Weights are always stored in kg; the unit only decides how a lift is shown and typed.
+DEFAULT_UNITS = {"Lat pulldown": "kg", "Ab crunch": "kg"}
+UNITS = ("lb", "kg")
 MIN_GROUP = 6          # observations needed before a comparison is shown
 
 
@@ -106,7 +110,10 @@ def validate(raw: dict) -> dict:
                 raise ValueError(f"{name}: weight must be 0-1000 kg and reps 0-100.")
             sets.append({"weight_kg": round(w, 3), "reps": reps})
         if sets:
-            out_ex.append({"name": name, "sets": sets})
+            row = {"name": name, "sets": sets}
+            if ex.get("unit") in UNITS:
+                row["unit"] = ex["unit"]
+            out_ex.append(row)
     if not out_ex:
         raise ValueError("Enter at least one set with reps.")
     rpe = raw.get("rpe")
@@ -226,12 +233,24 @@ def template(data: dict, weekday: int) -> list[dict]:
     past = sorted(data["workouts"], key=lambda w: w["date"])
     same_day = [w for w in past if date.fromisoformat(w["date"]).weekday() == weekday]
     names = [e["name"] for e in same_day[-1]["exercises"]] if same_day else         DEFAULT_ROUTINES.get(weekday, DEFAULT_ROUTINES[3])
-    last_sets = {}
+    last_sets, units = {}, dict(DEFAULT_UNITS)
     for w in past:
         for e in w["exercises"]:
             last_sets[e["name"]] = e["sets"]
-    return [{"name": n, "sets": [dict(s) for s in last_sets.get(n, [])] or [{"weight_kg": None, "reps": None} for _ in range(3)]}
+            if e.get("unit") in UNITS:
+                units[e["name"]] = e["unit"]
+    return [{"name": n, "unit": units.get(n), "sets": [dict(s) for s in last_sets.get(n, [])] or [{"weight_kg": None, "reps": None} for _ in range(3)]}
             for n in names]
+
+
+def lift_units(data: dict) -> dict[str, str]:
+    """The unit each exercise was last entered in, else its default."""
+    units = dict(DEFAULT_UNITS)
+    for w in sorted(data["workouts"], key=lambda x: x["date"]):
+        for e in w["exercises"]:
+            if e.get("unit") in UNITS:
+                units[e["name"]] = e["unit"]
+    return units
 
 
 def _workout_rows(data: dict) -> list[dict]:
@@ -242,7 +261,7 @@ def _workout_rows(data: dict) -> list[dict]:
             vol = sum(s["weight_kg"] * s["reps"] for s in e["sets"])
             est = [x for x in (e1rm(s["weight_kg"], s["reps"]) for s in e["sets"]) if x]
             top = max(e["sets"], key=lambda s: (s["weight_kg"], s["reps"]))
-            ex_rows.append({"name": e["name"], "region": region(e["name"]), "sets": len(e["sets"]),
+            ex_rows.append({"name": e["name"], "unit": e.get("unit"), "region": region(e["name"]), "sets": len(e["sets"]),
                             "reps": sum(s["reps"] for s in e["sets"]), "volume_kg": vol, "e1rm_kg": max(est) if est else None,
                             "top_kg": top["weight_kg"], "top_reps": top["reps"]})
             tonnage += vol
@@ -274,7 +293,7 @@ def summarize(data: dict, today: date, run_quality: list | None = None, health: 
     out: dict = {"n_workouts": len(rows), "planned_days": list(PLANNED_DAYS), "regions": REGIONS,
                  "workouts": [{k: r[k] for k in ("id", "date", "exercises", "rpe", "duration_min", "notes", "summary",
                                                   "tonnage_kg", "by_region", "srpe")} for r in reversed(rows)],
-                 "templates": {wd: template(data, wd) for wd in range(7)}}
+                 "templates": {wd: template(data, wd) for wd in range(7)}, "lift_units": lift_units(data)}
     out["known_exercises"] = sorted({e["name"] for r in rows for e in r["exercises"]} | set(REGIONS))
     if not rows:
         return out

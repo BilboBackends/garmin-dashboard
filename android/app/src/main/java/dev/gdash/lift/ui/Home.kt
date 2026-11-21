@@ -175,6 +175,7 @@ private fun LiftsCard(workouts: List<Workout>, units: Units, today: LocalDate) {
         val then = best(today.minusDays(84), today.minusDays(56))
         Triple(name, now, then)
     }
+    val unitOf = { name: String -> dev.gdash.lift.liftUnit(workouts, name, units) }
     if (rows.isEmpty()) return
     Card {
         Column(Modifier.padding(16.dp).fillMaxWidth()) {
@@ -184,7 +185,7 @@ private fun LiftsCard(workouts: List<Workout>, units: Units, today: LocalDate) {
             rows.forEach { (name, now, then) ->
                 Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                     Text(name, Modifier.weight(1f))
-                    Text(now?.let { "${units.format(it)} ${units.label}" } ?: "–", fontWeight = FontWeight.SemiBold)
+                    Text(now?.let { val u = unitOf(name); "${u.format(it)} ${u.label}" } ?: "–", fontWeight = FontWeight.SemiBold)
                     if (now != null && then != null) {
                         val pct = (now / then - 1) * 100
                         Spacer(Modifier.width(8.dp))
