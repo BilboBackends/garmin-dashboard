@@ -98,6 +98,11 @@ not already running. Close that window to stop the server.
   SDK (`android\local.properties` points at it). The build output goes to
   `%LOCALAPPDATA%\GarminDash-build`, outside OneDrive, whose syncing locks files
   mid-build.
+- **Daily log** (Strength tab and the app's home screen): tick a night out
+  (late, with drinks) on the evening it happened, and log body weight. Nights
+  out and the day after are kept out of the lifting comparisons and shown as
+  their own group, so a late Saturday is not blamed on Saturday's lifting.
+  Stored in `strength.json` under `days` and synced with the phone.
 - **Per-exercise units**: weights are stored in kg, but each exercise remembers
   the unit it is entered in (lb / kg switch on the exercise in the app and the
   dashboard form). Lat pulldown and ab crunch default to kg.

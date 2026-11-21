@@ -8,6 +8,7 @@ Everything runs on simulated data with known answers; nothing is sent anywhere
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import sys
@@ -257,9 +258,18 @@ def test_strength_log_and_interplay() -> None:
         if wd != 0:
             run_km[d] = 10.0
             prev_lift = (d - timedelta(days=1)).weekday() in (1, 3, 5)
-            quality.append([d.isoformat(), float((-2.0 if prev_lift else 0.5) + rng.normal(0, 0.5)), k])
-        hrv[d] = 60.0 - (6.0 if (d - timedelta(days=1)).weekday() in (1, 3, 5) else 0.0) + rng.normal(0, 1)
+            out_night = (d - timedelta(days=1)).weekday() == 5       # Saturday night out costs extra
+            quality.append([d.isoformat(), float((-2.0 if prev_lift else 0.5) - (3.0 if out_night else 0) + rng.normal(0, 0.5)), k])
+        hrv[d] = 60.0 - (6.0 if (d - timedelta(days=1)).weekday() in (1, 3, 5) else 0.0)             - (10.0 if (d - timedelta(days=1)).weekday() == 5 else 0.0) + rng.normal(0, 1)
     assert len(data["workouts"]) == 48
+    for k in range(16 * 7):                        # nights out are tagged, not assumed
+        d = start + timedelta(days=k)
+        if d.weekday() == 5:
+            strength.set_day(data, {"date": d.isoformat(), "night_out": True})
+    strength.set_day(data, {"date": start.isoformat(), "weight_kg": 80})
+    with contextlib.suppress(ValueError):
+        strength.set_day(data, {"date": start.isoformat(), "weight_kg": 900})
+        raise AssertionError("absurd body weight accepted")
     assert data["workouts"][0]["exercises"][2]["sets"] == [{"weight_kg": 60.0, "reps": 10}]   # empty row dropped
 
     today = start + timedelta(days=16 * 7 - 1)
@@ -275,6 +285,10 @@ def test_strength_log_and_interplay() -> None:
     assert abs(lower["mean"] + 2.0) < 0.4 and abs(none_["mean"] - 0.5) < 0.4, (lower, none_)
     night = {r["label"]: r for r in S["interplay"]["hrv"]}
     assert abs(night["Night after any lifting session"]["mean"] - night["Night after a day without lifting"]["mean"] + 6.0) < 1.5, night
+    # the Saturday night out is kept apart, so lifting is not blamed for it
+    assert abs(run_after["Day after a night out"]["mean"] + 5.0) < 0.5
+    assert S["body_weight"]["log"] == [[start.isoformat(), 80.0]] and S["days"][-1]["night_out"] is False
+    assert night["Night out"]["mean"] < night["Night after any lifting session"]["mean"] - 8
     # a brand-new log shows counts instead of results
     small = {"version": 1, "workouts": data["workouts"][:2]}
     S2 = strength.summarize(small, start + timedelta(days=4), run_quality=quality, health=None, run_km=run_km)
@@ -304,6 +318,16 @@ def test_per_exercise_units() -> None:
     assert strength.lift_units(data)["Ab crunch"] == "kg"
     res = strength.merge(data, [], 0)
     assert res["changes"][0]["exercises"][0]["unit"] == "kg"          # phones get the unit back
+    # daily log syncs both ways, newest write wins
+    t0 = strength.now_ms()
+    res = strength.merge(data, [], res["server_time"], [{"date": "2026-03-07", "night_out": True, "weight_kg": 81.2, "updated_at": t0},
+                                                        {"date": "2026-03-08", "weight_kg": 2, "updated_at": t0}])
+    assert res["day_changes"][0]["night_out"] and len(res["rejected_days"]) == 1
+    res2 = strength.merge(data, [], res["server_time"], [{"date": "2026-03-07", "night_out": False, "updated_at": t0 - 5}])
+    assert not res2["day_changes"] and data["days"][0]["night_out"]   # an older edit loses
+    strength.set_day(data, {"date": "2026-03-07", "night_out": False, "weight_kg": 81.2})
+    res3 = strength.merge(data, [], res2["server_time"])
+    assert res3["day_changes"] == [{"date": "2026-03-07", "night_out": False, "weight_kg": 81.2, "updated_at": data["days"][0]["updated_at"]}]
     print("per-exercise units ok")
 
 

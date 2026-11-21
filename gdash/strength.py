@@ -32,6 +32,10 @@ PLANNED_DAYS = (1, 3, 5)
 # Weights are always stored in kg; the unit only decides how a lift is shown and typed.
 DEFAULT_UNITS = {"Lat pulldown": "kg", "Ab crunch": "kg"}
 UNITS = ("lb", "kg")
+# Nights out (late, with alcohol) are tagged by date in the daily log. That night and the day after
+# are kept out of the lifting comparisons, because nights out often follow a lifting day (Saturday)
+# and would otherwise be blamed on the lifting. They are shown as their own group instead.
+DAY_FIELDS = ("date", "night_out", "weight_kg", "updated_at")
 MIN_GROUP = 6          # observations needed before a comparison is shown
 
 
@@ -62,6 +66,7 @@ def load(file: Path) -> dict:
     # changed (updated_at, for last-write-wins) and when this PC stored that version (server_at,
     # the cursor a phone syncs from). Deleted workouts leave a tombstone so phones drop them too.
     data.setdefault("deleted", [])
+    data.setdefault("days", [])       # daily log: {date, night_out, weight_kg, updated_at, server_at}
     for w in data["workouts"]:
         w.setdefault("uuid", str(uuidlib.uuid4()))
         w.setdefault("updated_at", w.get("id", now_ms()))
@@ -128,6 +133,28 @@ def validate(raw: dict) -> dict:
             "notes": str(raw.get("notes") or "").strip()[:500]}
 
 
+# ---------------------------------------------------------------------------
+# Daily log: nights out and body weight, one record per date (last write wins, like workouts).
+def validate_day(raw: dict) -> dict:
+    day = date.fromisoformat(str(raw.get("date")))
+    if day > date.today() + timedelta(days=1):
+        raise ValueError("That date is in the future.")
+    w = raw.get("weight_kg")
+    w = None if w in (None, "") else float(w)
+    if w is not None and not 25 <= w <= 300:
+        raise ValueError("Body weight must be between 55 and 660 lb.")
+    return {"date": day.isoformat(), "night_out": bool(raw.get("night_out")), "weight_kg": None if w is None else round(w, 3)}
+
+
+def set_day(data: dict, raw: dict) -> dict:
+    """Save one day from the dashboard (the whole record: night out and weight)."""
+    d = validate_day(raw)
+    stamp = _tick(data)
+    d.update(updated_at=stamp, server_at=stamp)
+    data["days"] = sorted([x for x in data.setdefault("days", []) if x["date"] != d["date"]] + [d], key=lambda x: x["date"])
+    return d
+
+
 def _new_id(data: dict) -> int:
     ids = {old["id"] for old in data["workouts"]}
     new = now_ms()
@@ -163,7 +190,7 @@ def delete(data: dict, wid: int) -> None:
 PHONE_FIELDS = ("uuid", "date", "exercises", "rpe", "duration_min", "notes", "updated_at")
 
 
-def merge(data: dict, changes: list[dict], since: int) -> dict:
+def merge(data: dict, changes: list[dict], since: int, day_changes: list[dict] | None = None) -> dict:
     """Two-way sync with a phone. Each side's newer version of a workout wins (by updated_at).
 
     changes: workouts edited on the phone since its last sync ({"uuid", "updated_at", "deleted"?, ...}).
@@ -208,9 +235,25 @@ def merge(data: dict, changes: list[dict], since: int) -> dict:
         by_uuid[uid] = w
         tomb.pop(uid, None)
     data["deleted"] = list(tomb.values())
+    days = {x["date"]: x for x in data.setdefault("days", [])}
+    rejected_days = []
+    for ch in (day_changes or [])[:2000]:
+        try:
+            updated = int(ch.get("updated_at"))
+            d = validate_day(ch)
+        except (TypeError, ValueError) as exc:
+            rejected_days.append({"date": str(ch.get("date")), "error": str(exc)})
+            continue
+        cur = days.get(d["date"])
+        if cur and updated <= cur["updated_at"]:
+            continue
+        d.update(updated_at=updated, server_at=stamp)
+        days[d["date"]] = d
+    data["days"] = sorted(days.values(), key=lambda x: x["date"])
+    out_days = [{k: x.get(k) for k in DAY_FIELDS} for x in data["days"] if x["server_at"] > since]
     out = [{k: w.get(k) for k in PHONE_FIELDS} for w in data["workouts"] if w["server_at"] > since]
     out += [{"uuid": t["uuid"], "updated_at": t["updated_at"], "deleted": True} for t in data["deleted"] if t["server_at"] > since]
-    return {"server_time": stamp, "changes": out, "rejected": rejected}
+    return {"server_time": stamp, "changes": out, "rejected": rejected, "day_changes": out_days, "rejected_days": rejected_days}
 
 
 def to_csv(data: dict) -> str:
@@ -282,7 +325,7 @@ def _group(values: list[float], label: str, rng) -> dict:
 
 
 def summarize(data: dict, today: date, run_quality: list | None = None, health: dict | None = None,
-              run_km: dict[date, float] | None = None) -> dict:
+              run_km: dict[date, float] | None = None, garmin_weight: dict[date, float] | None = None) -> dict:
     """Everything the Strength tab shows.
 
     run_quality: [[date, % vs fitness curve, activity id], ...] from analysis.json (weather-adjusted)
@@ -295,6 +338,13 @@ def summarize(data: dict, today: date, run_quality: list | None = None, health: 
                                                   "tonnage_kg", "by_region", "srpe")} for r in reversed(rows)],
                  "templates": {wd: template(data, wd) for wd in range(7)}, "lift_units": lift_units(data)}
     out["known_exercises"] = sorted({e["name"] for r in rows for e in r["exercises"]} | set(REGIONS))
+    days = data.get("days", [])
+    nights = {date.fromisoformat(x["date"]) for x in days if x.get("night_out")}
+    out["days"] = [{k: x.get(k) for k in ("date", "night_out", "weight_kg")} for x in reversed(days)
+                   if x.get("night_out") or x.get("weight_kg")][:120]
+    out["body_weight"] = {"log": [[x["date"], x["weight_kg"]] for x in days if x.get("weight_kg")],
+                          "garmin": sorted([d.isoformat(), float(v)] for d, v in (garmin_weight or {}).items() if 25 <= v <= 300)}
+    out["nights_out_28d"] = sum(1 for d in nights if today - timedelta(days=28) < d <= today)
     if not rows:
         return out
 
@@ -349,13 +399,16 @@ def summarize(data: dict, today: date, run_quality: list | None = None, health: 
 
     # ---- lifting and running ----
     lift_day = {date.fromisoformat(r["date"]): r for r in rows}
-    inter: dict = {"min_group": MIN_GROUP, "since": rows[0]["date"]}
+    inter: dict = {"min_group": MIN_GROUP, "since": rows[0]["date"], "nights_out": len(nights)}
     if run_quality:
         q = [(date.fromisoformat(d[:10]), float(v)) for d, v, _ in run_quality if v is not None]
         q = [(d, v) for d, v in q if first <= d <= today]
-        after_lower, after_upper, after_none, same_day = [], [], [], []
+        after_lower, after_upper, after_none, same_day, after_social = [], [], [], [], []
         for d, v in q:
             prev = lift_day.get(d - timedelta(days=1))
+            if d - timedelta(days=1) in nights:
+                after_social.append(v)
+                continue
             if prev is None:
                 after_none.append(v)
             elif prev["lower"]:
@@ -367,7 +420,8 @@ def summarize(data: dict, today: date, run_quality: list | None = None, health: 
         inter["run_after"] = [_group(after_lower, "Day after a squat or deadlift session", rng),
                               _group(after_upper, "Day after an upper-body-only session", rng),
                               _group(after_none, "No lifting the day before", rng),
-                              _group(same_day, "Run on a lifting day", rng)]
+                              _group(same_day, "Run on a lifting day", rng),
+                              _group(after_social, "Day after a night out", rng)]
     if health:
         for key, label in (("hrv", "Overnight HRV"), ("rhr", "Resting heart rate")):
             series_h = health.get(key) or {}
@@ -381,12 +435,17 @@ def summarize(data: dict, today: date, run_quality: list | None = None, health: 
                 if len(base) >= 10:
                     dev[d] = float(vals[i] - np.mean(base))
             # the night after day d is recorded on the morning of d + 1
-            lift_n = [dev[d + timedelta(days=1)] for d in lift_day if d + timedelta(days=1) in dev]
-            lower_n = [dev[d + timedelta(days=1)] for d, r in lift_day.items() if r["lower"] and d + timedelta(days=1) in dev]
-            rest_n = [dev[d] for d in dev if d - timedelta(days=1) >= first and (d - timedelta(days=1)) not in lift_day]
+            social = lambda d: d in nights
+            evenings = [d - timedelta(days=1) for d in dev if first <= d - timedelta(days=1) <= today]
+            val = lambda d: dev[d + timedelta(days=1)]
+            lower_n = [val(d) for d in evenings if not social(d) and d in lift_day and lift_day[d]["lower"]]
+            lift_n = [val(d) for d in evenings if not social(d) and d in lift_day]
+            rest_n = [val(d) for d in evenings if not social(d) and d not in lift_day]
+            social_n = [val(d) for d in evenings if social(d)]
             inter[key] = [_group(lower_n, "Night after a squat or deadlift session", rng),
                           _group(lift_n, "Night after any lifting session", rng),
-                          _group(rest_n, "Night after a day without lifting", rng)]
+                          _group(rest_n, "Night after a day without lifting", rng),
+                          _group(social_n, "Night out", rng)]
     if run_km is not None:
         # lift performance: top-set e1RM against the median of that lift's previous five sessions
         perf_light, perf_heavy, perf_long = [], [], []

@@ -65,8 +65,8 @@ fun SettingsScreen(onBack: () -> Unit) {
         ) {
             Card {
                 Column(Modifier.padding(16.dp).fillMaxWidth()) {
-                    Text("Default weight unit", style = MaterialTheme.typography.titleSmall)
-                    Text("Each exercise can use its own unit: tap lb / kg on it in a workout. Lat pulldown and ab crunch start in kg.",
+                    Text("Weight unit", style = MaterialTheme.typography.titleSmall)
+                    Text("One-rep maxes and workout summaries are shown in this unit. When logging, each exercise is typed in the unit its machine shows (tap lb / kg on it); lat pulldown and ab crunch start in kg.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row {
                         Units.entries.forEach { u ->

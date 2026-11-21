@@ -212,3 +212,7 @@ a.btn { text-decoration: none; display: inline-block; }
 .paircode > div { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .paircode b { font-size: 30px; letter-spacing: 0.12em; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .paircode p { margin: 6px 0 0; color: var(--ink2); max-width: 70ch; }
+
+/* daily log */
+.field.check { display: flex; flex-direction: row; align-items: center; gap: 8px; align-self: end; padding-bottom: 6px; }
+.field.check input { width: 18px; height: 18px; }

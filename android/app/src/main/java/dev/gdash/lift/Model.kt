@@ -95,6 +95,31 @@ data class Workout(
     }
 }
 
+/** One day of the daily log: a night out (tagged on the evening it happened) and body weight. */
+data class DayLog(
+    val date: LocalDate,
+    val nightOut: Boolean = false,
+    val weightKg: Double? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val pending: Boolean = true,
+) {
+    fun toWire(): JSONObject = JSONObject().put("date", date.toString()).put("night_out", nightOut)
+        .put("weight_kg", weightKg ?: JSONObject.NULL).put("updated_at", updatedAt)
+
+    fun toLocal(): JSONObject = toWire().put("pending", pending)
+
+    companion object {
+        fun fromJson(o: JSONObject, pending: Boolean = o.optBoolean("pending", false)) = DayLog(
+            LocalDate.parse(o.getString("date")), o.optBoolean("night_out", false), o.optDoubleOrNull("weight_kg"),
+            o.optLong("updated_at", 0), pending,
+        )
+    }
+}
+
+/** Body weight to one decimal in the chosen unit. */
+fun Units.formatBody(kg: Double?): String =
+    if (kg == null) "" else String.format(java.util.Locale.US, "%.1f", fromKg(kg)).removeSuffix(".0")
+
 fun JSONObject.optDoubleOrNull(key: String): Double? =
     if (!has(key) || isNull(key)) null else optDouble(key).takeUnless { it.isNaN() }
 
@@ -178,7 +203,6 @@ fun Workout.summary(units: Units): String = exercises.joinToString(" · ") { e -
     val top = e.sets.maxByOrNull { it.weightKg ?: 0.0 }
     val reps = e.sets.mapNotNull { it.reps }
     val repTxt = if (reps.isNotEmpty() && reps.all { it == reps[0] }) "${e.sets.size}×${reps[0]}" else "${e.sets.size} sets"
-    val u = e.displayUnit(units)
-    val w = top?.weightKg?.takeIf { it > 0 }?.let { " @ ${u.format(it)} ${u.label}" } ?: ""
+    val w = top?.weightKg?.takeIf { it > 0 }?.let { " @ ${units.format(it)} ${units.label}" } ?: ""
     "${e.name} $repTxt$w"
 }

@@ -164,7 +164,7 @@ object Sync {
         Repo.updateStatus { it.copy(running = true, lastAttemptAt = System.currentTimeMillis()) }
         val host = findPc(context)
         if (host == null) {
-            val waiting = Repo.pending().size
+            val waiting = Repo.pendingCount()
             Repo.updateStatus {
                 it.copy(running = false, message = if (waiting > 0) "PC not reachable. $waiting waiting; will retry on Wi-Fi." else "PC not reachable right now.")
             }
@@ -172,7 +172,10 @@ object Sync {
         }
         val pending = Repo.pending()
         val sent = pending.associate { it.uuid to it.updatedAt }
+        val pendingDays = Repo.pendingDays()
+        val sentDays = pendingDays.associate { it.date to it.updatedAt }
         val body = JSONObject().put("since", Repo.status.value.since).put("changes", JSONArray().apply { pending.forEach { put(it.toWire()) } })
+            .put("days", JSONArray().apply { pendingDays.forEach { put(it.toWire()) } })
         val reply = runCatching { http("http://$host/phone/sync", body, token, 15000) }.getOrElse { e ->
             Repo.updateStatus { it.copy(running = false, message = "Sync failed: ${e.message}") }
             return Result.Failed(e.message ?: "error")
@@ -191,6 +194,8 @@ object Sync {
         val rej = reply.body.optJSONArray("rejected") ?: JSONArray()
         val rejected = (0 until rej.length()).associate { rej.getJSONObject(it).let { r -> r.optString("uuid") to r.optString("error") } }
         Repo.applySync(sent, incoming, rejected)
+        val dayChanges = reply.body.optJSONArray("day_changes") ?: JSONArray()
+        Repo.applyDaySync(sentDays, (0 until dayChanges.length()).map { DayLog.fromJson(dayChanges.getJSONObject(it), pending = false) })
         reply.body.optJSONArray("known_exercises")?.let { arr ->
             Repo.prefs.edit().putStringSet("known_exercises", (0 until arr.length()).map { arr.getString(it) }.toSet()).apply()
         }
@@ -208,7 +213,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         Repo.init(applicationContext)
         return when (Sync.syncNow(applicationContext)) {
             Sync.Result.Ok, Sync.Result.NotPaired -> androidx.work.ListenableWorker.Result.success()
-            is Sync.Result.Failed -> if (Repo.pending().isNotEmpty() && runAttemptCount < 5)
+            is Sync.Result.Failed -> if (Repo.pendingCount() > 0 && runAttemptCount < 5)
                 androidx.work.ListenableWorker.Result.retry() else androidx.work.ListenableWorker.Result.success()
         }
     }

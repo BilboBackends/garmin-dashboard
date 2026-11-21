@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.LocalDate
 import kotlin.math.roundToInt
 
 /**
@@ -18,6 +19,11 @@ import kotlin.math.roundToInt
 object Repo {
     private lateinit var file: File
     private lateinit var draftFile: File
+    private lateinit var daysFile: File
+    private var dayMap: Map<LocalDate, DayLog> = emptyMap()
+    private val _days = MutableStateFlow<Map<LocalDate, DayLog>>(emptyMap())
+    /** Daily log (nights out, body weight) by date. */
+    val days: StateFlow<Map<LocalDate, DayLog>> = _days.asStateFlow()
     lateinit var prefs: SharedPreferences
         private set
     private val lock = Any()
@@ -39,6 +45,12 @@ object Repo {
         if (ready) return
         file = File(context.filesDir, "workouts.json")
         draftFile = File(context.filesDir, "draft.json")
+        daysFile = File(context.filesDir, "days.json")
+        dayMap = runCatching {
+            val arr = JSONArray(daysFile.readText())
+            (0 until arr.length()).map { DayLog.fromJson(arr.getJSONObject(it)) }.associateBy { it.date }
+        }.getOrDefault(emptyMap())
+        _days.value = dayMap
         prefs = context.getSharedPreferences("liftlog", Context.MODE_PRIVATE)
         all = runCatching {
             val arr = JSONArray(file.readText())
@@ -108,6 +120,39 @@ object Repo {
     }
 
     fun pending(): List<Workout> = synchronized(lock) { all.filter { it.pending } }
+
+    /** Workouts and daily-log days not yet confirmed by the PC. */
+    fun pendingCount(): Int = synchronized(lock) { all.count { it.pending } + dayMap.values.count { it.pending } }
+
+    // ---- daily log ----
+    private fun persistDays() {
+        val arr = JSONArray()
+        dayMap.values.sortedBy { it.date }.forEach { arr.put(it.toLocal()) }
+        val tmp = File(daysFile.parentFile, "days.json.tmp")
+        tmp.writeText(arr.toString())
+        tmp.renameTo(daysFile)
+        _days.value = dayMap
+    }
+
+    fun saveDay(d: DayLog) = synchronized(lock) {
+        val old = dayMap[d.date]
+        dayMap = dayMap + (d.date to d.copy(updatedAt = maxOf(System.currentTimeMillis(), (old?.updatedAt ?: 0) + 1), pending = true))
+        persistDays()
+    }
+
+    fun pendingDays(): List<DayLog> = synchronized(lock) { dayMap.values.filter { it.pending } }
+
+    fun applyDaySync(sent: Map<LocalDate, Long>, incoming: List<DayLog>) = synchronized(lock) {
+        val m = dayMap.toMutableMap()
+        for ((d, at) in sent) m[d]?.let { if (it.updatedAt == at) m[d] = it.copy(pending = false) }
+        for (x in incoming) {
+            val cur = m[x.date]
+            if (cur != null && cur.pending && cur.updatedAt > x.updatedAt) continue
+            m[x.date] = x.copy(pending = false)
+        }
+        dayMap = m
+        persistDays()
+    }
 
     /**
      * Apply a sync response. [sent] is what was pushed (uuid to updatedAt) so a workout edited again

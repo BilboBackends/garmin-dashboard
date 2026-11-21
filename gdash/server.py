@@ -125,7 +125,8 @@ class App:
         finally:
             store.close()
         return strength.summarize(data, today, run_quality=quality,
-                                  health={k: health.get(k) for k in ("hrv", "rhr")}, run_km=km)
+                                  health={k: health.get(k) for k in ("hrv", "rhr")}, run_km=km,
+                                  garmin_weight=health.get("weight"))
 
     def change_strength(self, body: dict) -> dict:
         with self.lock:
@@ -135,6 +136,8 @@ class App:
                 strength.upsert(data, body.get("workout") or {})
             elif body.get("action") == "delete":
                 strength.delete(data, int(body["id"]))
+            elif body.get("action") == "day":
+                strength.set_day(data, body.get("day") or {})
             else:
                 raise ValueError("unknown action")
             strength.save(file, data)
@@ -143,12 +146,13 @@ class App:
     # ---- phone app ----
     def phone_sync(self, body: dict) -> dict:
         changes = body.get("changes") or []
-        if not isinstance(changes, list):
+        day_changes = body.get("days") or []
+        if not isinstance(changes, list) or not isinstance(day_changes, list):
             raise ValueError("changes must be a list")
         with self.lock:
             file = strength.path(self.db_path.parent, self.demo)
             data = strength.load(file)
-            result = strength.merge(data, changes, int(body.get("since") or 0))
+            result = strength.merge(data, changes, int(body.get("since") or 0), day_changes)
             strength.save(file, data)
         result["known_exercises"] = sorted({e["name"] for w in data["workouts"] for e in w["exercises"]} | set(strength.REGIONS))
         return result

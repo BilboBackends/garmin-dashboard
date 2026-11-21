@@ -26,7 +26,6 @@ async function viewStrength(root) {
 
 function drawStrength(root, S, t) {
   const today = DATA.meta.today, U = wu();
-  const liftU = (name, own) => own || S.lift_units[name] || U;
   const formBox = h("div");
   const openForm = (w) => { formBox.replaceChildren(); workoutForm(formBox, S, w); formBox.scrollIntoView({ behavior: "smooth", block: "start" }); };
   root.append(h("div", { class: "detail-head" }, h("h2", null, "Strength training"),
@@ -37,6 +36,10 @@ function drawStrength(root, S, t) {
   const phoneBox = h("div", { class: "phonebox" });
   root.append(phoneBox);
   phoneCard(phoneBox);
+  const dayBox = h("div", { class: "grid g2", style: "margin-bottom:14px" });
+  root.append(dayBox);
+  dailyLogCard(dayBox, S);
+  bodyWeightCard(dayBox, S, t);
 
   const loggedToday = S.workouts.some((w) => w.date === today);
   const planned = S.planned_days.includes(weekdayOf(today));
@@ -62,8 +65,7 @@ function drawStrength(root, S, t) {
   tile(k, { label: "Last 4 weeks", value: String(C.last4_sessions), unit: `of ${C.last4_weeks * 3 || 12}`, sub: C.full_weeks ? `${C.weeks_with_3} of ${C.full_weeks} full weeks with all three` : "first full week in progress" });
   S.lifts.filter((l) => l.region !== "core").slice(0, 4).forEach((l) => {
     const cur = l.current_kg ?? l.best_kg, ch = l.current_kg && l.eight_weeks_ago_kg ? (l.current_kg / l.eight_weeks_ago_kg - 1) * 100 : null;
-    const lu = liftU(l.name);
-    tile(k, { label: `${l.name}, estimated 1RM`, value: fmtU(cur, lu), unit: lu, delta: ch == null ? null : `${Math.abs(ch).toFixed(1)}% in 8 weeks`, dir: ch == null || Math.abs(ch) < 0.5 ? null : ch > 0 ? "up" : "down", goodDir: "up", sub: ch == null ? (l.current_kg ? `best ${fmtU(l.best_kg, lu)} ${lu}` : `last done ${fmtDate(l.last_date)}`) : null });
+    tile(k, { label: `${l.name}, estimated 1RM`, value: fmtW(cur), unit: U, delta: ch == null ? null : `${Math.abs(ch).toFixed(1)}% in 8 weeks`, dir: ch == null || Math.abs(ch) < 0.5 ? null : ch > 0 ? "up" : "down", goodDir: "up", sub: ch == null ? (l.current_kg ? `best ${fmtW(l.best_kg)} ${U}` : `last done ${fmtDate(l.last_date)}`) : null });
   });
 
   // ---------- progress ----------
@@ -88,7 +90,7 @@ function drawStrength(root, S, t) {
   // ---------- lifting and running ----------
   const I = S.interplay;
   root.append(h("h2", null, "Lifting and running"),
-    h("p", { class: "lede" }, `Comparisons from ${fmtDate(I.since)}, when your log starts. Each group needs at least ${I.min_group} observations before it shows a result; until then the card shows how many it has. These are patterns in your own data, not proof of cause.`));
+    h("p", { class: "lede" }, `Comparisons from ${fmtDate(I.since)}, when your log starts. Each group needs at least ${I.min_group} observations before it shows a result; until then the card shows how many it has. These are patterns in your own data, not proof of cause. Nights you tick as a night out, and the day after, are left out of the lifting groups and shown as their own group, so a late night after Saturday's lifting is not blamed on the lifting.${I.nights_out ? "" : " No nights out are tagged yet."}`));
   g = h("div", { class: "grid g2" }); root.append(g);
   const pctF = (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}%`;
   interplayCard(g, "Your run the day after lifting", "Run quality is how much faster (+) or slower than your fitness curve you ran at the same heart rate, after the weather. From the Analysis tab, so it updates after each sync.", I.run_after, pctF, "Run quality, % against your fitness curve.");
@@ -101,16 +103,16 @@ function drawStrength(root, S, t) {
   g = h("div", { class: "grid g2" }); root.append(g);
   {
     const c = card(g, { title: "Recent workouts", sub: "Click a row to edit or delete it." });
-    const desc = (w) => w.summary.map((e) => `${e.name} ${e.sets}×${Math.round(e.reps / e.sets)}${e.top_kg ? ` @ ${fmtU(e.top_kg, liftU(e.name, e.unit))} ${liftU(e.name, e.unit)}` : ""}`).join(", ");
-    c.el.append(simpleTable(["Date", "Exercises (sets × reps @ top weight)", `Volume (${U})`, "Effort"],
+    const desc = (w) => w.summary.map((e) => `${e.name} ${e.sets}×${Math.round(e.reps / e.sets)}${e.top_kg ? ` @ ${fmtW(e.top_kg)}` : ""}`).join(", ");
+    c.el.append(simpleTable(["Date", `Exercises (sets × reps @ top weight, ${U})`, `Volume (${U})`, "Effort"],
       S.workouts.slice(0, 40).map((w) => ({ onclick: () => openForm(w), cells: [fmtDate(w.date), desc(w), Math.round(toW(w.tonnage_kg)).toLocaleString(), w.rpe ? `${num(w.rpe, 0)}/10` : null] })), { left: 2, maxHeight: 420 }));
     c.finish();
   }
   {
     const c = card(g, { title: "Personal records", sub: "Sessions that beat a lift's previous best estimated 1RM." });
     if (!S.prs.length) c.el.append(h("div", { class: "empty" }, "None yet: records start from your second session of each lift."));
-    else c.el.append(simpleTable(["Date", "Lift", "Best set", "Estimated 1RM", "Previous best"],
-      S.prs.map((p) => { const u = liftU(p.exercise); return { cells: [fmtDate(p.date), p.exercise, `${fmtU(p.top_kg, u)} ${u} × ${p.top_reps}`, `${fmtU(p.e1rm_kg, u)} ${u}`, `${fmtU(p.previous_kg, u)} ${u}`] }; }), { left: 2 }));
+    else c.el.append(simpleTable(["Date", "Lift", `Best set (${U})`, `Estimated 1RM (${U})`, "Previous best"],
+      S.prs.map((p) => ({ cells: [fmtDate(p.date), p.exercise, `${fmtW(p.top_kg)} × ${p.top_reps}`, fmtW(p.e1rm_kg), fmtW(p.previous_kg)] })), { left: 2 }));
     c.finish();
   }
   root.append(h("p", { class: "note" }, "Your workouts are kept in strength.json in the data folder (%LOCALAPPDATA%\\GarminDash), which is not backed up by OneDrive. Unlike your Garmin data they cannot be downloaded again, so use Export CSV now and then for a backup."));
@@ -145,7 +147,7 @@ function workoutForm(box, S, existing) {
   const err = h("p", { class: "note", role: "alert" });
   const listId = "known-exercises";
   const c = card(box, { title: existing ? `Edit workout, ${fmtDate(existing.date)}` : "Log a workout",
-    sub: existing ? "Change anything and save, or delete the workout." : `Starts from your usual ${WEEKDAYS[weekdayOf(m.date)]} routine with last session's weights. Edit what changed; empty rows are ignored.` });
+    sub: (existing ? "Change anything and save, or delete the workout." : `Starts from your usual ${WEEKDAYS[weekdayOf(m.date)]} routine with last session's weights. Edit what changed; empty rows are ignored.`) + ` Each exercise is typed in the unit its machine shows; everything else on this page is in ${U}.` });
   c.el.classList.add("wform");
   const body = h("div"); c.el.append(body);
 
@@ -236,4 +238,67 @@ async function phoneCard(box, info) {
       h("button", { class: info.devices.length ? "btn" : "btn primary", type: "button", disabled: !info.running, onclick: () => act({ action: "code" }) }, info.devices.length ? "Pair another phone" : "Pair a phone")));
   }
   c.finish();
+}
+
+// ---------- daily log: nights out and body weight ----------
+const BW_STEP = () => (state.km ? 0.1 : 0.2);
+const fmtBW = (kg) => (kg == null ? "" : String(+toW(kg).toFixed(1)));
+
+function dailyLogCard(parent, S) {
+  const today = DATA.meta.today, U = wu();
+  const byDate = Object.fromEntries(S.days.map((d) => [d.date, d]));
+  const c = card(parent, { title: "Daily log", sub: "Tick a night out (late, with drinks) on the evening it happened, and log your body weight. Both sync with the phone app." });
+  const body = h("div"); c.el.append(body);
+  const err = h("p", { class: "note", role: "alert" });
+  let day = today;
+  function draw() {
+    body.replaceChildren();
+    const rec = byDate[day] || { night_out: false, weight_kg: null };
+    const dateIn = h("input", { type: "date", class: "text", style: "width:auto", id: "dl-date", max: today });
+    dateIn.value = day;
+    dateIn.addEventListener("change", () => { day = dateIn.value || today; draw(); });
+    const wIn = h("input", { class: "num sm", type: "number", inputmode: "decimal", id: "dl-weight", min: 0, max: 700, step: BW_STEP() });
+    wIn.value = fmtBW(rec.weight_kg);
+    const out = h("input", { type: "checkbox", id: "dl-out" });
+    out.checked = !!rec.night_out;
+    const save = async () => {
+      err.textContent = "";
+      const w = wIn.value === "" ? null : (state.km ? Number(wIn.value) : Number(wIn.value) * KG_PER_LB);
+      try { await postJSON("/api/strength", { action: "day", day: { date: day, night_out: out.checked, weight_kg: w } }); render(); }
+      catch (e) { err.textContent = e.message; }
+    };
+    body.append(h("div", { class: "fields" },
+      h("label", { class: "field", for: "dl-date" }, h("span", null, "Date"), dateIn),
+      h("label", { class: "field", for: "dl-weight" }, h("span", null, `Body weight (${U})`), wIn),
+      h("label", { class: "field check", for: "dl-out" }, out, h("span", null, "Night out"))),
+      h("div", { class: "row-btns", style: "margin-top:10px" }, h("button", { class: "btn primary", type: "button", onclick: save }, "Save"), err));
+    const recent = S.days.filter((d) => d.night_out).slice(0, 6);
+    body.append(h("p", { class: "note" }, recent.length
+      ? `Nights out in the last four weeks: ${S.nights_out_28d}. Latest: ${recent.map((d) => fmtDate(d.date)).join(", ")}.`
+      : "No nights out tagged yet."));
+  }
+  draw();
+  c.finish();
+}
+
+function bodyWeightCard(parent, S, t) {
+  const U = wu(), B = S.body_weight;
+  const log = B.log.map(([d, kg]) => [d, +toW(kg).toFixed(1)]);
+  // 7-day average of logged weights, to see the trend through daily water swings
+  const trend = log.map(([d], i) => {
+    const t0 = new Date(d + "T12:00:00") - 7 * 864e5;
+    const win = log.filter(([x], j) => j <= i && new Date(x + "T12:00:00") > t0).map(([, v]) => v);
+    return [d, +(win.reduce((a, b) => a + b, 0) / win.length).toFixed(1)];
+  });
+  const since = log.length ? log[0][0] : null;
+  const allGarmin = B.garmin.map(([d, kg]) => [d, +toW(kg).toFixed(1)]);
+  // older Garmin Connect weigh-ins only when they are close enough to share the chart
+  const garmin = since ? allGarmin.filter(([d]) => new Date(since) - new Date(d) < 365 * 864e5) : [];
+  const o = baseOption(t, { legend: ["Logged", "7-day average", ...(garmin.length ? ["Garmin Connect"] : [])], tip: tip((v) => `${num(v, 1)} ${U}`) });
+  o.series = [dots("Logged", log, t.s[0]), line("7-day average", trend, t.s[0]), ...(garmin.length ? [dots("Garmin Connect", garmin, t.s[2])] : [])];
+  if (o.yAxis) o.yAxis.scale = true;
+  const latest = log.length ? log[log.length - 1] : null;
+  chartCard(parent, { title: `Body weight (${U})`, sub: latest ? `Latest ${num(latest[1], 1)} ${U} on ${fmtDate(latest[0])}. Weigh at the same time each day (morning, after the bathroom) so the numbers compare.` : "Log your weight in the daily log or the phone app.",
+    height: 220, vf: (v) => num(v, 1), empty: "No weights logged yet." + (allGarmin.length ? ` Garmin Connect has ${allGarmin.length} older weigh-ins, the last on ${fmtDate(allGarmin[allGarmin.length - 1][0])}.` : "") },
+    log.length ? o : null);
 }

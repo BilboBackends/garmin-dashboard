@@ -37,7 +37,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.KeyboardType
+import dev.gdash.lift.DayLog
 import dev.gdash.lift.PLANNED_DAYS
+import dev.gdash.lift.SyncWorker
+import dev.gdash.lift.formatBody
+import kotlin.math.roundToInt
 import dev.gdash.lift.Repo
 import dev.gdash.lift.Sync
 import dev.gdash.lift.Units
@@ -74,7 +85,7 @@ fun HomeScreen(onEdit: (String?, LocalDate) -> Unit, onSettings: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                SyncCard(status.paired, status.running, status.lastSyncAt, status.message, Repo.pending().size,
+                SyncCard(status.paired, status.running, status.lastSyncAt, status.message, Repo.pendingCount(),
                     onSync = { scope.launch { Sync.syncNow(ctx) } }, onSetup = onSettings)
             }
             if (draft != null) {
@@ -91,6 +102,7 @@ fun HomeScreen(onEdit: (String?, LocalDate) -> Unit, onSettings: () -> Unit) {
                 }
             }
             item { TodayCard(today, workouts, units, draft == null, onEdit) }
+            item { DayLogCard(today, units) { SyncWorker.soon(ctx) } }
             item { LiftsCard(workouts, units, today) }
             item {
                 Text("Recent workouts", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
@@ -162,6 +174,54 @@ private fun TodayCard(today: LocalDate, workouts: List<Workout>, units: Units, c
     }
 }
 
+/** Nights out (tap the evening it happened) and today's body weight. */
+@Composable
+private fun DayLogCard(today: LocalDate, units: Units, onChanged: () -> Unit) {
+    val days by Repo.days.collectAsState()
+    val yesterday = today.minusDays(1)
+    val todayRec = days[today]
+    var weight by remember(todayRec?.weightKg, units) { mutableStateOf(units.formatBody(todayRec?.weightKg)) }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun toggle(d: LocalDate) {
+        val cur = days[d] ?: DayLog(d)
+        Repo.saveDay(cur.copy(nightOut = !cur.nightOut)); onChanged()
+    }
+    Card {
+        Column(Modifier.padding(16.dp).fillMaxWidth()) {
+            Text("Daily log", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.size(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Night out", Modifier.weight(1f))
+                FilterChip(selected = days[yesterday]?.nightOut == true, onClick = { toggle(yesterday) }, label = { Text("Last night") })
+                Spacer(Modifier.width(8.dp))
+                FilterChip(selected = todayRec?.nightOut == true, onClick = { toggle(today) }, label = { Text("Tonight") })
+            }
+            Text("Late night with drinks. Kept out of the lifting comparisons so the lifting is not blamed for it.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.size(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(value = weight, onValueChange = { weight = it.filter { c -> c.isDigit() || c == '.' || c == ',' }.take(6); error = null },
+                    label = { Text("Body weight today (${units.label})") }, singleLine = true, isError = error != null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                val saved = units.formatBody(todayRec?.weightKg)
+                Button(onClick = {
+                    val v = weight.replace(',', '.').toDoubleOrNull()
+                    val kg = v?.let { units.toKg(it) }
+                    if (weight.isNotBlank() && (kg == null || kg !in 25.0..300.0)) { error = if (units == Units.KG) "Enter a weight between 25 and 300 kg." else "Enter a weight between 55 and 660 lb."; return@Button }
+                    Repo.saveDay((todayRec ?: DayLog(today)).copy(weightKg = kg?.let { (it * 1000).roundToInt() / 1000.0 })); onChanged()
+                }, enabled = weight != saved) { Text("Save") }
+            }
+            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            val last = days.values.filter { it.weightKg != null && it.date < today }.maxByOrNull { it.date }
+            last?.let {
+                Text("Last: ${units.formatBody(it.weightKg)} ${units.label} on ${it.date.format(DAY_FMT)}",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
 @Composable
 private fun LiftsCard(workouts: List<Workout>, units: Units, today: LocalDate) {
     val lifts = listOf("Squat", "Deadlift", "Bench press", "Lat pulldown")
@@ -175,7 +235,6 @@ private fun LiftsCard(workouts: List<Workout>, units: Units, today: LocalDate) {
         val then = best(today.minusDays(84), today.minusDays(56))
         Triple(name, now, then)
     }
-    val unitOf = { name: String -> dev.gdash.lift.liftUnit(workouts, name, units) }
     if (rows.isEmpty()) return
     Card {
         Column(Modifier.padding(16.dp).fillMaxWidth()) {
@@ -185,7 +244,7 @@ private fun LiftsCard(workouts: List<Workout>, units: Units, today: LocalDate) {
             rows.forEach { (name, now, then) ->
                 Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
                     Text(name, Modifier.weight(1f))
-                    Text(now?.let { val u = unitOf(name); "${u.format(it)} ${u.label}" } ?: "–", fontWeight = FontWeight.SemiBold)
+                    Text(now?.let { "${units.format(it)} ${units.label}" } ?: "–", fontWeight = FontWeight.SemiBold)
                     if (now != null && then != null) {
                         val pct = (now / then - 1) * 100
                         Spacer(Modifier.width(8.dp))
