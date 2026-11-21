@@ -50,7 +50,10 @@ def create(items: list[dict], name: str, change: str, start: str, weeks: int) ->
     weeks = int(weeks)
     if not 4 <= weeks <= 26:
         raise ValueError("Length must be 4 to 26 weeks.")
-    exp = {"id": int(time.time() * 1000), "name": name, "change": change, "start": start_d.isoformat(),
+    new_id = int(time.time() * 1000)
+    while any(e["id"] == new_id for e in items):   # two creates in the same millisecond
+        new_id += 1
+    exp = {"id": new_id, "name": name, "change": change, "start": start_d.isoformat(),
            "weeks": weeks, "ended": None, "created": date.today().isoformat()}
     items.append(exp)
     return exp

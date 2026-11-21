@@ -9,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from datetime import date
+from datetime import date, timedelta
 
-from . import analytics, config, experiments, plan
+from . import analytics, config, experiments, phone, plan, strength
 from .store import Store
 
 
@@ -22,6 +22,8 @@ class App:
         self.lock = threading.Lock()
         self._cache: tuple[float, bytes] | None = None
         self.sync_state = {"running": False, "log": [], "ok": None}
+        self.pairing = phone.Pairing(db_path.parent, demo)
+        self.phone_service: phone.PhoneService | None = None
 
     def dashboard(self) -> bytes:
         with self.lock:
@@ -104,11 +106,69 @@ class App:
         p = plan.load(plan.path(self.db_path.parent, self.demo))
         if not p:
             return {"plan": None}
+        lifts = {w["date"] for w in strength.load(strength.path(self.db_path.parent, self.demo))["workouts"]}
         store = Store(self.db_path)
         try:
-            return {"plan": p, "status": plan.status(p, store)}
+            return {"plan": p, "status": plan.status(p, store, lift_days=lifts)}
         finally:
             store.close()
+
+    def strength(self) -> dict:
+        data = strength.load(strength.path(self.db_path.parent, self.demo))
+        A = self._analysis()
+        quality = (A or {}).get("fitness", {}).get("quality")
+        today = date.today()
+        store = Store(self.db_path)
+        try:
+            health, _ = analytics.resolve_health(store)
+            km = strength.run_km_by_day(store, today - timedelta(days=800))
+        finally:
+            store.close()
+        return strength.summarize(data, today, run_quality=quality,
+                                  health={k: health.get(k) for k in ("hrv", "rhr")}, run_km=km)
+
+    def change_strength(self, body: dict) -> dict:
+        with self.lock:
+            file = strength.path(self.db_path.parent, self.demo)
+            data = strength.load(file)
+            if body.get("action") == "save":
+                strength.upsert(data, body.get("workout") or {})
+            elif body.get("action") == "delete":
+                strength.delete(data, int(body["id"]))
+            else:
+                raise ValueError("unknown action")
+            strength.save(file, data)
+        return self.strength()
+
+    # ---- phone app ----
+    def phone_sync(self, body: dict) -> dict:
+        changes = body.get("changes") or []
+        if not isinstance(changes, list):
+            raise ValueError("changes must be a list")
+        with self.lock:
+            file = strength.path(self.db_path.parent, self.demo)
+            data = strength.load(file)
+            result = strength.merge(data, changes, int(body.get("since") or 0))
+            strength.save(file, data)
+        result["known_exercises"] = sorted({e["name"] for w in data["workouts"] for e in w["exercises"]} | set(strength.REGIONS))
+        return result
+
+    def phone_info(self) -> dict:
+        svc = self.phone_service
+        return {"devices": self.pairing.devices(), "code": self.pairing.code_info(), "port": phone.PORT,
+                "addresses": phone.lan_addresses(), "running": bool(svc and svc.httpd), "error": svc.error if svc else None}
+
+    def change_phone(self, body: dict) -> dict:
+        if body.get("action") == "code":
+            self.pairing.new_code()
+        elif body.get("action") == "remove":
+            self.pairing.remove(str(body.get("id")))
+        else:
+            raise ValueError("unknown action")
+        return self.phone_info()
+
+    def strength_csv(self) -> bytes:
+        return strength.to_csv(strength.load(strength.path(self.db_path.parent, self.demo))).encode("utf-8-sig")
 
     def change_plan(self, body: dict) -> dict:
         with self.lock:
@@ -175,6 +235,19 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                     self._json(app.experiments())
                 elif url.path == "/api/plan":
                     self._json(app.plan())
+                elif url.path == "/api/strength":
+                    self._json(app.strength())
+                elif url.path == "/api/phone":
+                    self._json(app.phone_info())
+                elif url.path == "/api/strength.csv":
+                    body = app.strength_csv()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="workouts-{date.today().isoformat()}.csv"')
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
                 elif url.path == "/api/analysis":
                     path = app.db_path.parent / "analysis.json"
                     if app.demo or not path.exists():
@@ -199,7 +272,7 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
             if route == "/api/sync":
                 self._json({"started": app.start_sync(), "demo": app.demo})
                 return
-            if route not in ("/api/experiments", "/api/plan"):
+            if route not in ("/api/experiments", "/api/plan", "/api/strength", "/api/phone"):
                 self._json({"error": "not found"}, 404)
                 return
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -212,7 +285,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("expected a JSON object")
-                self._json(app.change_experiments(body) if route == "/api/experiments" else app.change_plan(body))
+                handler = {"/api/experiments": app.change_experiments, "/api/plan": app.change_plan,
+                           "/api/strength": app.change_strength, "/api/phone": app.change_phone}[route]
+                self._json(handler(body))
             except (ValueError, KeyError, TypeError) as exc:
                 self._json({"error": str(exc) or type(exc).__name__}, 400)
             except Exception as exc:
@@ -232,11 +307,18 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(db_path: Path, *, demo: bool = False, port: int = 8765, open_browser: bool = True) -> None:
+def serve(db_path: Path, *, demo: bool = False, port: int = 8765, open_browser: bool = True,
+          phone_sync: bool = True) -> None:
     app = App(db_path, demo)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     url = f"http://127.0.0.1:{port}/"
     print(f"Dashboard running at {url}  (Ctrl+C to stop)")
+    if phone_sync and not demo:
+        app.phone_service = phone.PhoneService(app.pairing, app.phone_sync)
+        if app.phone_service.start():
+            print(f"Phone sync listening on the home network, port {phone.PORT}")
+        else:
+            print(f"Phone sync off: {app.phone_service.error}")
     if open_browser:
         import webbrowser
         webbrowser.open(url)
@@ -245,4 +327,6 @@ def serve(db_path: Path, *, demo: bool = False, port: int = 8765, open_browser: 
     except KeyboardInterrupt:
         pass
     finally:
+        if app.phone_service:
+            app.phone_service.stop()
         server.server_close()

@@ -75,6 +75,28 @@ not already running. Close that window to stop the server.
   0.1 degree, about 10 km) and date ranges are sent; the per-run lookup happens
   locally. Runs elsewhere are not weather-adjusted. Code: `gdash/weather.py`.
 
+- **Strength** (Strength tab): log weight workouts by hand after each session.
+  The form starts from the routine for that weekday (the latest workout on the
+  same weekday, else the built-in Tuesday deadlift / Thursday and Saturday
+  squat routine) with last session's sets filled in. The tab tracks estimated
+  one-rep max (Epley, sets of 1-12 reps), records, weekly volume by body region
+  and consistency, and compares run quality the day after lifting, overnight
+  HRV and resting heart rate after lifting, and lift performance after big
+  running days. Each comparison waits for 6 observations per group. Code:
+  `gdash/strength.py`. Workouts live only in `strength.json` (they cannot be
+  re-downloaded), so use **Export CSV** for backups.
+
+- **Lift Log phone app** (`android/`): an Android app for logging workouts at
+  the gym, offline. It syncs both ways with the dashboard over home Wi-Fi when
+  the dashboard is running (pair once from the Strength tab). The dashboard adds
+  a small sync service on port 8766 that answers only `/phone/hello`,
+  `/phone/pair` and `/phone/sync` and needs the phone's key; the PC announces
+  itself over mDNS (`_gdash._tcp`). `scripts\allow-phone-sync.ps1` (admin)
+  marks the home network Private and opens ports 8766 and 5353 on Private
+  networks only. Code: `gdash/phone.py`, merge logic in `gdash/strength.py`.
+  Build: `cd android; .\gradlew assembleRelease` with JDK 17 and the Android
+  SDK (`android\local.properties` points at it).
+
 The plan and experiments are stored as `plan.json` and `experiments.json`, and
 the weather cache as `weather.json`, all in the data folder.
 

@@ -136,6 +136,9 @@ def run(log=print) -> dict:
         "runs": [[row.start.strftime("%Y-%m-%d"), round(float(row.v_now_terms), 4), int(idx)]
                  for idx, row in per_run.iterrows()],
         "weather_adjusted": bool(F["weather"]),
+        # run quality: % faster (+) or slower than the fitness curve predicts, weather-adjusted
+        "quality": [[row.start.strftime("%Y-%m-%d"), round(float(row.day_effect_pct), 3), int(idx)]
+                    for idx, row in per_run.iterrows()],
         "peak": {"date": curve.idxmax(), "v": float(curve.max()), "v_uncorrected": float(F_raw["curve"].max())},
         "low": {"date": curve.loc["2021-06-01":].idxmin(), "v": float(curve.loc["2021-06-01":].min())},
         "now": {"v": float(curve.iloc[-1]), "v_uncorrected": float(F_raw["curve"].iloc[-1])},

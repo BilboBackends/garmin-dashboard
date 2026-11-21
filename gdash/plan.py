@@ -94,7 +94,7 @@ def _runs_by_day(store: Store, since: date) -> dict[date, list[float]]:
     return out
 
 
-def status(plan: dict, store: Store, today: date | None = None) -> dict:
+def status(plan: dict, store: Store, today: date | None = None, lift_days: set[str] | None = None) -> dict:
     today = today or date.today()
     week = monday(today)
     by_day = _runs_by_day(store, week - timedelta(weeks=13))
@@ -158,7 +158,8 @@ def status(plan: dict, store: Store, today: date | None = None) -> dict:
         "run_days_done": run_days_done, "run_days": plan["run_days"], "runs_left": runs_left, "days_left": days_left,
         "per_run_km": round(per_run, 2) if per_run else None, "typical_run_km": round(typical, 2) if typical else None,
         "ran_today": ran_today, "load_ratio": round(ratio, 2) if ratio is not None else None,
-        "days": [{"date": d.isoformat(), "km": round(sum(by_day.get(d, [])), 2)} for d in days],
+        "days": [{"date": d.isoformat(), "km": round(sum(by_day.get(d, [])), 2),
+                  "lift": d.isoformat() in (lift_days or ())} for d in days],
         "notes": notes, "history": history, "upcoming": upcoming,
         "weeks_to_goal": weeks_to_goal,
     }

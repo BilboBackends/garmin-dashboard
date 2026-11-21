@@ -196,3 +196,19 @@ input.text, textarea.text {
   padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
   color: var(--ink); font: inherit; font-size: 14px; width: min(100%, 520px);
 }
+
+/* strength */
+input.num.sm { width: 92px; font-size: 15px; padding: 5px 8px; }
+.daystrip .lift { display: block; font-style: normal; font-size: 10.5px; color: var(--s3); font-weight: 600; }
+.wform .ex-block { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 10px; }
+.wform .ex-name { font-weight: 600; width: min(100%, 260px); }
+.wform table.sets { width: auto; margin: 6px 0 2px; }
+.wform table.sets td, .wform table.sets th { padding: 3px 10px 3px 0; border: 0; }
+a.btn { text-decoration: none; display: inline-block; }
+
+/* phone pairing */
+.phonebox { margin-bottom: 14px; }
+.paircode { margin-top: 10px; }
+.paircode > div { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.paircode b { font-size: 30px; letter-spacing: 0.12em; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
+.paircode p { margin: 6px 0 0; color: var(--ink2); max-width: 70ch; }

@@ -22,7 +22,7 @@ os.environ["GDASH_DATA_DIR"] = TMP
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from gdash import experiments, plan, weather  # noqa: E402
+from gdash import experiments, phone, plan, strength, weather  # noqa: E402
 from gdash.lab import fitness  # noqa: E402
 from gdash.store import Store  # noqa: E402
 
@@ -222,9 +222,162 @@ def test_weekly_plan() -> None:
     print("ok  weekly plan: build/cutback/hold sequence, capping after real weeks, this-week status")
 
 
+# ---------------------------------------------------------------------------
+def test_strength_log_and_interplay() -> None:
+    assert strength.e1rm(100, 1) == 100 and abs(strength.e1rm(100, 5) - 116.667) < 0.01 and strength.e1rm(100, 15) is None
+    data = {"version": 1, "workouts": []}
+    # empty log: templates follow the routine (Tuesday deadlift, otherwise squat)
+    assert [e["name"] for e in strength.template(data, 1)][0] == "Deadlift"
+    assert [e["name"] for e in strength.template(data, 3)][0] == "Squat"
+    for bad in ({"date": "2026-01-06", "exercises": []},
+                {"date": "2026-01-06", "exercises": [{"name": "Squat", "sets": [{"weight_kg": 2000, "reps": 5}]}]},
+                {"date": "2026-01-06", "exercises": [{"name": "", "sets": [{"weight_kg": 50, "reps": 5}]}]},
+                {"date": "2026-01-06", "rpe": 11, "exercises": [{"name": "Squat", "sets": [{"weight_kg": 50, "reps": 5}]}]}):
+        try:
+            strength.upsert(data, bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+
+    # 16 weeks of Tue/Thu/Sat sessions, squat and deadlift rising 1 kg a week, bench flat
+    rng = np.random.default_rng(5)
+    start = date(2026, 1, 5)                       # a Monday
+    quality, run_km, hrv = [], {}, {}
+    for k in range(16 * 7):
+        d = start + timedelta(days=k)
+        wd = d.weekday()
+        if wd in (1, 3, 5):
+            legs = "Deadlift" if wd == 1 else "Squat"
+            base = (140 if legs == "Deadlift" else 110) + k / 7
+            strength.upsert(data, {"date": d.isoformat(), "rpe": 7, "duration_min": 60, "exercises": [
+                {"name": legs, "sets": [{"weight_kg": base, "reps": 5}] * 3},
+                {"name": "Bench press", "sets": [{"weight_kg": 80, "reps": 5}] * 3},
+                {"name": "Lat pulldown", "sets": [{"weight_kg": 60, "reps": 10}, {"weight_kg": "", "reps": ""}]},
+                {"name": "Ab crunch", "sets": [{"weight_kg": 30, "reps": 15}] * 2}]})
+        if wd != 0:
+            run_km[d] = 10.0
+            prev_lift = (d - timedelta(days=1)).weekday() in (1, 3, 5)
+            quality.append([d.isoformat(), float((-2.0 if prev_lift else 0.5) + rng.normal(0, 0.5)), k])
+        hrv[d] = 60.0 - (6.0 if (d - timedelta(days=1)).weekday() in (1, 3, 5) else 0.0) + rng.normal(0, 1)
+    assert len(data["workouts"]) == 48
+    assert data["workouts"][0]["exercises"][2]["sets"] == [{"weight_kg": 60.0, "reps": 10}]   # empty row dropped
+
+    today = start + timedelta(days=16 * 7 - 1)
+    S = strength.summarize(data, today, run_quality=quality, health={"hrv": hrv, "rhr": {}}, run_km=run_km)
+    lifts = {l["name"]: l for l in S["lifts"]}
+    assert lifts["Squat"]["current_kg"] > lifts["Squat"]["eight_weeks_ago_kg"] and abs(lifts["Bench press"]["best_kg"] - 80 * (1 + 5 / 30)) < 1e-6
+    assert any(p["exercise"] == "Squat" for p in S["prs"]) and not any(p["exercise"] == "Bench press" for p in S["prs"])
+    assert S["consistency"]["this_week"] == 3 and S["consistency"]["weeks_with_3"] == S["consistency"]["full_weeks"] == 15, S["consistency"]
+    assert S["templates"][1][0]["name"] == "Deadlift" and S["templates"][1][0]["sets"][0]["weight_kg"] > 150
+    run_after = {r["label"]: r for r in S["interplay"]["run_after"]}
+    lower = run_after["Day after a squat or deadlift session"]
+    none_ = run_after["No lifting the day before"]
+    assert abs(lower["mean"] + 2.0) < 0.4 and abs(none_["mean"] - 0.5) < 0.4, (lower, none_)
+    night = {r["label"]: r for r in S["interplay"]["hrv"]}
+    assert abs(night["Night after any lifting session"]["mean"] - night["Night after a day without lifting"]["mean"] + 6.0) < 1.5, night
+    # a brand-new log shows counts instead of results
+    small = {"version": 1, "workouts": data["workouts"][:2]}
+    S2 = strength.summarize(small, start + timedelta(days=4), run_quality=quality, health=None, run_km=run_km)
+    assert all("mean" not in r for r in S2["interplay"]["run_after"])
+    csv_text = strength.to_csv(data)
+    assert csv_text.splitlines()[0].startswith("date,exercise,set,weight_kg,weight_lb") and len(csv_text.splitlines()) > 400
+    wid = data["workouts"][0]["id"]
+    strength.upsert(data, {"id": wid, "date": data["workouts"][0]["date"], "exercises": [{"name": "Squat", "sets": [{"weight_kg": 50, "reps": 5}]}]})
+    assert len(data["workouts"]) == 48 and data["workouts"][0]["exercises"][0]["sets"][0]["weight_kg"] == 50
+    strength.delete(data, wid)
+    assert len(data["workouts"]) == 47
+    print("ok  strength: validation, templates, progress and records, consistency, lifting-running comparisons, CSV, edit/delete")
+
+
+# ---------------------------------------------------------------------------
+def test_phone_sync_and_pairing() -> None:
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    file = Path(TMP) / "strength-sync.json"
+    data = strength.load(file)
+    pc = strength.upsert(data, {"date": "2026-03-03", "exercises": [{"name": "Deadlift", "sets": [{"weight_kg": 140, "reps": 5}]}]})
+    assert pc["uuid"] and pc["updated_at"] == pc["server_at"]
+    first = strength.merge(data, [], 0)                       # a new phone pulls everything
+    assert [c["uuid"] for c in first["changes"]] == [pc["uuid"]] and "id" not in first["changes"][0]
+    cursor = first["server_time"]
+    t = strength.now_ms()
+    new = {"uuid": "phone-1", "updated_at": t, "date": "2026-03-05",
+           "exercises": [{"name": "Squat", "sets": [{"weight_kg": 110, "reps": 5}] * 3}], "rpe": 8, "duration_min": 50, "notes": ""}
+    stale = {**pc, "updated_at": pc["updated_at"] - 1, "exercises": [{"name": "Deadlift", "sets": [{"weight_kg": 1, "reps": 1}]}]}
+    bad = {"uuid": "phone-2", "updated_at": t, "date": "2026-03-06", "exercises": []}
+    res = strength.merge(data, [new, stale, bad], cursor)
+    assert len(data["workouts"]) == 2 and data["workouts"][0]["exercises"][0]["sets"][0]["weight_kg"] == 140   # stale edit ignored
+    assert [r["uuid"] for r in res["rejected"]] == ["phone-2"], res["rejected"]
+    assert {c["uuid"] for c in res["changes"]} == {"phone-1"}, res["changes"]   # the phone's own write is echoed with the new cursor
+    cursor = res["server_time"]
+    # dashboard deletes the phone's workout; the phone learns about it on its next sync
+    strength.delete(data, next(w["id"] for w in data["workouts"] if w["uuid"] == "phone-1"))
+    res = strength.merge(data, [], cursor)
+    assert res["changes"] == [{"uuid": "phone-1", "updated_at": res["changes"][0]["updated_at"], "deleted": True}], res
+    # phone deletes the PC workout with a newer timestamp
+    res = strength.merge(data, [{"uuid": pc["uuid"], "updated_at": strength.now_ms() + 5, "deleted": True}], res["server_time"])
+    assert data["workouts"] == [] and {t_["uuid"] for t_ in data["deleted"]} == {"phone-1", pc["uuid"]}
+    strength.save(file, data)
+    assert strength.load(file)["deleted"]
+
+    # pairing: hashes only, ten-guess limit, removal
+    pairing = phone.Pairing(Path(TMP))
+    try:
+        pairing.pair("ABCD-EFGH", "Pixel")
+        raise AssertionError("paired without a code")
+    except PermissionError:
+        pass
+    code = pairing.new_code()["code"]
+    try:
+        pairing.pair("WRONG-CODE", "Pixel")
+        raise AssertionError("accepted a wrong code")
+    except PermissionError:
+        pass
+    token = pairing.pair(code.lower().replace("-", " "), "Pixel 8")
+    assert len(token) >= 40 and token not in (Path(TMP) / "phone.json").read_text()
+    assert pairing.check(token)["name"] == "Pixel 8" and pairing.check("nope") is None
+    assert pairing.code_info() is None                        # one use only
+
+    # the network listener, on a free port, without announcing it on the real network
+    store = {"data": strength.load(Path(TMP) / "strength-lan.json")}
+
+    def sync(body):
+        out = strength.merge(store["data"], body.get("changes") or [], int(body.get("since") or 0))
+        return out
+    svc = phone.PhoneService(pairing, sync, port=0)
+    svc._announce = lambda: None
+    assert svc.start()
+    base = f"http://127.0.0.1:{svc.httpd.server_address[1]}"
+
+    def call(path, body=None, token_=None):
+        req = urllib.request.Request(base + path, data=None if body is None else _json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {token_}"} if token_ else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, _json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, _json.loads(e.read())
+    try:
+        assert call("/phone/hello")[1]["app"] == "gdash"
+        assert call("/phone/sync", {"since": 0, "changes": []})[0] == 401
+        assert call("/phone/sync", {"since": 0, "changes": []}, "forged")[0] == 401
+        assert call("/api/dashboard")[0] == 404                # nothing else is exposed
+        status, body = call("/phone/sync", {"since": 0, "changes": [new]}, token)
+        assert status == 200 and body["changes"][0]["uuid"] == "phone-1", body
+        pairing.remove(pairing.devices()[0]["id"])
+        assert call("/phone/sync", {"since": 0, "changes": []}, token)[0] == 401     # removed devices lose access
+    finally:
+        svc.stop()
+    print("ok  phone sync: two-way merge with last-write-wins and deletions; pairing codes and keys; LAN listener exposes only its routes")
+
+
 if __name__ == "__main__":
     test_weather_places_and_lookup()
     test_fitness_recovers_heat_effect()
     test_experiment_evaluation()
     test_weekly_plan()
+    test_strength_log_and_interplay()
+    test_phone_sync_and_pairing()
     print("all checks passed")

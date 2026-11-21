@@ -1,7 +1,7 @@
 /* Garmin dashboard front end. All data comes from the local server; nothing leaves the machine. */
 "use strict";
 
-const TABS = [["overview", "Overview"], ["analysis", "Analysis"], ["running", "Running"], ["runs", "Runs"], ["health", "Health"], ["explore", "Explore"]];
+const TABS = [["overview", "Overview"], ["analysis", "Analysis"], ["running", "Running"], ["strength", "Strength"], ["runs", "Runs"], ["health", "Health"], ["explore", "Explore"]];
 const RANGES = [[90, "3M"], [182, "6M"], [365, "1Y"], [730, "2Y"], [0, "All"]];
 const MILE = 1609.344;
 
@@ -256,7 +256,7 @@ function drawPlan(box, P, editing = false) {
   tile(k, { label: "Goal", value: fmtU(plan.goal_km, 0), unit: `${U}/wk`, sub: S.weeks_to_goal ? `about ${S.weeks_to_goal} weeks away at +${plan.ramp_pct}% a week` : "Reached: holding" });
   const names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   box.append(h("div", { class: "daystrip", role: "list", "aria-label": "Distance by day this week" }, S.days.map((d, i) => h("div", { role: "listitem", class: (d.km ? "ran" : "") + (d.date === S.today ? " today" : "") + (d.date > S.today ? " future" : "") },
-    h("span", null, names[i]), h("b", null, d.km ? fmtU(d.km) : d.date > S.today ? "" : "–")))));
+    h("span", null, names[i]), h("b", null, d.km ? fmtU(d.km) : d.date > S.today ? "" : "–"), d.lift ? h("i", { class: "lift" }, "Lifted") : null))));
   if (S.notes.length) {
     const icon = { warn: "!", info: "i" };
     const notes = h("div", { class: "insights" });
@@ -834,7 +834,7 @@ function render() {
   document.querySelectorAll("#units button").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.v === "km") === state.km)));
   if (!DATA) { root.append(h("div", { class: "card empty" }, "Loading…")); return; }
   if (!DATA.meta.activities && !Object.keys(DATA.health).length) { onboarding(root); return; }
-  ({ overview: viewOverview, analysis: viewAnalysis, running: viewRunning, runs: viewRuns, health: viewHealth, explore: viewExplore })[state.tab](root);
+  ({ overview: viewOverview, analysis: viewAnalysis, running: viewRunning, strength: viewStrength, runs: viewRuns, health: viewHealth, explore: viewExplore })[state.tab](root);
 }
 
 function onboarding(root) {

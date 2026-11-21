@@ -28,15 +28,18 @@ param(
 
 $ErrorActionPreference = "Stop"
 $TaskName = "Garmin dashboard daily sync"
+$ServerTask = "Garmin dashboard server"
 $Project = Split-Path -Parent $PSScriptRoot
 $Python = Join-Path $Project ".venv\Scripts\python.exe"
 $PythonW = Join-Path $Project ".venv\Scripts\pythonw.exe"
 $Shortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "Garmin Dashboard.lnk"
 
 if ($Uninstall) {
-  if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-    Write-Host "Removed scheduled task '$TaskName'."
+  foreach ($t in $TaskName, $ServerTask) {
+    if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
+      Unregister-ScheduledTask -TaskName $t -Confirm:$false
+      Write-Host "Removed scheduled task '$t'."
+    }
   }
   if (Test-Path $Shortcut) { Remove-Item $Shortcut; Write-Host "Removed $Shortcut." }
   return
@@ -58,6 +61,15 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Se
   -Description "Pulls new Garmin data and refreshes the dashboard analysis. Log: %LOCALAPPDATA%\GarminDash\autosync.log" -Force | Out-Null
 Write-Host "Scheduled task '$TaskName' set for $SyncTime daily (runs at next chance if the PC was off)."
 
+# ---- dashboard server at sign-in (also runs the phone-sync service) ----
+$action = New-ScheduledTaskAction -Execute $PythonW -Argument "-m gdash serve --no-browser" -WorkingDirectory $Project
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName $ServerTask -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+  -Description "Runs the Garmin dashboard (http://127.0.0.1:8765) and the Lift Log phone-sync service in the background." -Force | Out-Null
+Write-Host "Scheduled task '$ServerTask' starts the dashboard in the background when you sign in."
+
 # ---- desktop shortcut ----
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut($Shortcut)
@@ -65,7 +77,7 @@ $lnk.TargetPath = $Python
 $lnk.Arguments = "-m gdash open"
 $lnk.WorkingDirectory = $Project
 $lnk.WindowStyle = 7   # minimised
-$lnk.Description = "Open the Garmin dashboard (close the minimised window to stop the server)"
+$lnk.Description = "Open the Garmin dashboard (starts it first if the background task is not running)"
 $lnk.IconLocation = "$env:SystemRoot\System32\imageres.dll,144"
 $lnk.Save()
 Write-Host "Desktop shortcut created: $Shortcut"
