@@ -30,23 +30,60 @@ stored on this PC only, and is served to your browser from `127.0.0.1`.
 To look around before syncing: `.\.venv\Scripts\python.exe -m gdash serve --demo`
 (simulated athlete, clearly labelled, stored separately from real data).
 
+## Daily sync and a desktop shortcut (optional)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1              # sync daily at 09:00
+powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -SyncTime 07:30
+powershell -ExecutionPolicy Bypass -File scripts\setup-windows.ps1 -Uninstall
+```
+
+This adds a scheduled task that syncs and refreshes the analysis once a day
+with no window (if the PC was off, it runs at the next chance; progress goes to
+`autosync.log` in the data folder), and a **Garmin Dashboard** desktop shortcut
+that opens the dashboard, starting the server in a minimised window if it is
+not already running. Close that window to stop the server.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `sync` | Pulls anything new. Safe to stop and re-run; it resumes. `--since 2023-01-01` limits health history, `--files runs` skips non-run files. |
+| `sync` | Pulls anything new. Safe to stop and re-run; it resumes. `--since 2023-01-01` limits health history, `--files runs` skips non-run files, `--analyze` re-runs the study afterwards, `--log` also writes `autosync.log`. |
 | `serve` | Starts the dashboard. `--demo` for simulated data, `--port N` to change port. The **Sync now** button does the same as `sync`. |
 | `probe` | Tests the key and writes the *structure* (no values) of each response to `probe.json` in the data folder. |
+| `open` | Opens the dashboard, starting the server only if it is not already running (what the shortcut runs). |
 | `status` | Shows what is stored locally. |
 | `reprocess` | Recomputes all metrics from files already on disk, with no API calls. |
 | `analyze` | Runs the training-response study that fills the **Analysis** tab. Takes about 20 seconds. Also runs automatically after **Sync now**. |
+
+## Weekly plan, experiments and weather
+
+- **Weekly plan** (Overview tab): set a starting week, a goal, a weekly build
+  percentage and an optional easier week every few weeks. The panel shows this
+  week's target, what is left and per-run distances, and warns about sharp
+  ramps. A week's target never exceeds one build step above the most you ran in
+  the last three weeks, so a missed week does not become a jump. Code:
+  `gdash/plan.py`.
+- **Experiments** (Analysis tab): name a change, a start date and a length.
+  The training-response model forecasts your fitness from the distance you
+  actually run, holding moderate and hard minutes at their pre-start level;
+  the verdict compares the last four weeks against that forecast with a stated
+  margin. Code: `gdash/experiments.py`.
+- **Weather**: the study fetches hourly temperature and dew point from
+  Open-Meteo's historical archive (free, no key) and adds them to the fitness
+  model. Only the centres of the places you run regularly (20+ runs, rounded to
+  0.1 degree, about 10 km) and date ranges are sent; the per-run lookup happens
+  locally. Runs elsewhere are not weather-adjusted. Code: `gdash/weather.py`.
+
+The plan and experiments are stored as `plan.json` and `experiments.json`, and
+the weather cache as `weather.json`, all in the data folder.
 
 ## Where things live
 
 - Code: this folder. `gdash/` is the Python package, `web/` the front end.
 - Data: `%LOCALAPPDATA%\GarminDash\` (SQLite database, downloaded activity
   files, cached token). Override with the `GDASH_DATA_DIR` environment variable.
-- Tests: `.\.venv\Scripts\python.exe tests\test_pipeline.py` (no account needed).
+- Tests: `.\.venv\Scripts\python.exe tests\test_pipeline.py` and `tests\test_features.py` (no account or network needed).
 
 ## What the numbers are
 
@@ -79,7 +116,7 @@ to the data folder. The code is in `gdash/lab/`:
   (Garmin's VO2 max estimate, performance condition, stamina, Body Battery at
   run time, sweat loss, and your RPE/feel ratings).
 - `fitness.py` fits the fitness index: pace at 150 bpm, with heart rate, time
-  into the run, season, time of day and the change of watch/strap separated
+  into the run, measured temperature and dew point, season, time of day and the change of watch/strap separated
   out by regression.
 - `response.py` fits how that index responds to training over four-week
   blocks, with bootstrap intervals and held-out tests.

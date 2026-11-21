@@ -222,9 +222,90 @@ function segbar(parent, label, parts, colors) {
   parent.append(bar);
 }
 
+/** POST JSON to the local server; throws with the server's message on failure. */
+async function postJSON(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json();
+  if (!r.ok || out.error) throw new Error(out.error || `HTTP ${r.status}`);
+  return out;
+}
+const isoMonday = (iso) => { const x = new Date(iso + "T12:00:00"); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x.toISOString().slice(0, 10); };
+
+// ---------- weekly plan (Overview) ----------
+function planSection(root) {
+  const box = h("div", { class: "plan" });
+  root.append(box);
+  if (DATA.meta.demo) return;
+  fetch("/api/plan").then((r) => r.json()).then((P) => { if (box.isConnected) drawPlan(box, P); }).catch(() => {});
+}
+
+function drawPlan(box, P, editing = false) {
+  const t = theme(), U = du(), toU = (km) => km * 1000 / unitM(), fmtU = (km, d = 1) => (km == null ? "–" : toU(km).toFixed(d));
+  box.replaceChildren();
+  if (editing || !P.plan) { planForm(box, P, !P.plan && !editing); return; }
+  const S = P.status, plan = P.plan;
+  const kindWord = { build: "Build week", cutback: "Easier week", hold: "At goal: hold", before: "Plan not started" }[S.kind] || "";
+  box.append(h("div", { class: "detail-head" }, h("h2", null, "This week's plan"),
+    h("div", { class: "row-btns" },
+      h("button", { class: "btn", type: "button", onclick: () => drawPlan(box, P, true) }, "Edit plan"),
+      h("button", { class: "btn", type: "button", onclick: async () => { if (!confirm("Remove the weekly plan?")) return; drawPlan(box, await postJSON("/api/plan", { clear: true })); } }, "Remove"))));
+  const k = h("div", { class: "grid kpis" }); box.append(k);
+  tile(k, { label: "This week", value: `${fmtU(S.done_km)} / ${fmtU(S.target)}`, unit: U, sub: kindWord + (S.capped ? ` · capped from ${fmtU(S.planned_target)}` : "") });
+  tile(k, { label: "Left to run", value: fmtU(S.remaining_km), unit: U, sub: S.remaining_km <= 0 ? "Target reached" : S.runs_left ? `${S.runs_left} run${S.runs_left > 1 ? "s" : ""} of about ${fmtU(S.per_run_km)} ${U}` : S.run_days_done >= S.run_days ? "All planned run days done: fine to leave it" : "No days left this week" });
+  tile(k, { label: "Run days", value: `${S.run_days_done} / ${S.run_days}`, sub: `${S.days_left} day${S.days_left === 1 ? "" : "s"} left${S.ran_today ? ", ran today" : ""}` });
+  tile(k, { label: "Goal", value: fmtU(plan.goal_km, 0), unit: `${U}/wk`, sub: S.weeks_to_goal ? `about ${S.weeks_to_goal} weeks away at +${plan.ramp_pct}% a week` : "Reached: holding" });
+  const names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  box.append(h("div", { class: "daystrip", role: "list", "aria-label": "Distance by day this week" }, S.days.map((d, i) => h("div", { role: "listitem", class: (d.km ? "ran" : "") + (d.date === S.today ? " today" : "") + (d.date > S.today ? " future" : "") },
+    h("span", null, names[i]), h("b", null, d.km ? fmtU(d.km) : d.date > S.today ? "" : "–")))));
+  if (S.notes.length) {
+    const icon = { warn: "!", info: "i" };
+    const notes = h("div", { class: "insights" });
+    S.notes.forEach((n) => notes.append(h("div", { class: "card insight" }, h("div", { class: `badge ${n.level}`, "aria-hidden": "true" }, icon[n.level] || "i"), h("div", { class: "detail" }, n.text))));
+    box.append(notes);
+  }
+  const hist = S.history.map((w) => [w.week, +toU(w.actual).toFixed(1)]);
+  const tgt = S.history.filter((w) => w.target != null).map((w) => [w.week, +toU(w.target).toFixed(1)]);
+  const up = [[S.week, +toU(S.target).toFixed(1)], ...S.upcoming.map((w) => [w.week, +toU(w.target).toFixed(1)])];
+  const o = baseOption(t, { legend: ["Ran", "Target", "Coming weeks"], zero: true, tip: tip((v) => `${num(v, 1)} ${U}`, (x) => `Week of ${fmtDate(x)}`) });
+  o.series = [bars("Ran", hist, t.s[0]), line("Target", tgt, t.ink2, { showSymbol: true, symbolSize: 5 }),
+    line("Coming weeks", up, t.ink2, { lineStyle: { width: 2, color: t.ink2, type: "dashed" }, showSymbol: true, symbolSize: 5 })];
+  chartCard(box, { title: `Weekly distance against the plan (${U})`, sub: `Builds ${plan.ramp_pct}% a week from ${fmtU(plan.start_km, 0)} to ${fmtU(plan.goal_km, 0)} ${U}` + (plan.cutback_every ? `, with an easier week (${plan.cutback_pct}%) every ${plan.cutback_every} weeks.` : "."), height: 230, xf: (x) => `Week of ${fmtDate(x)}`, vf: (v) => num(v, 1),
+    note: "This week's target never goes more than one step above the most you ran in the last three weeks, so a missed week does not turn into a jump." }, o);
+}
+
+function planForm(box, P, compact) {
+  const U = du(), toU = (km) => km * 1000 / unitM(), toKm = (x) => x * unitM() / 1000;
+  const recent = DATA.weeks.slice(-5, -1), avg = recent.length ? recent.reduce((a, w) => a + w.dist, 0) / recent.length / 1000 : 30;
+  const R = ANALYSIS && ANALYSIS.response ? ANALYSIS.response.current : null;
+  const p = P.plan || { start_km: avg, goal_km: R ? R.km + 20 : avg * 1.25, ramp_pct: 8, run_days: 5, cutback_every: 4, cutback_pct: 80 };
+  box.append(h("h2", null, "This week's plan"));
+  if (compact) {
+    box.append(h("div", { class: "card", style: "display:flex;gap:14px;align-items:center;flex-wrap:wrap" },
+      h("p", { style: "margin:0;flex:1;min-width:240px", class: "lede" }, "Set a weekly distance goal and the dashboard will lay out a gradual build, track each week against it and warn you before a jump."),
+      h("button", { class: "btn primary", type: "button", onclick: () => { box.replaceChildren(); planForm(box, P, false); } }, "Set up a plan")));
+    return;
+  }
+  const vals = { start: toU(p.start_km).toFixed(0), goal: toU(p.goal_km).toFixed(0), ramp: p.ramp_pct, days: p.run_days, every: p.cutback_every, cut: p.cutback_pct };
+  const field = (key, label, attrs) => { const input = h("input", { class: "num", type: "number", id: `pl-${key}`, value: vals[key], ...attrs }); input.addEventListener("input", () => { vals[key] = input.value; }); return h("label", { class: "field", for: `pl-${key}` }, h("span", null, label), input); };
+  const err = h("p", { class: "note", role: "alert" });
+  const c = card(box, { title: P.plan ? "Edit weekly plan" : "Set up a weekly plan", sub: `Your last four full weeks averaged ${toU(avg).toFixed(1)} ${U}.` + (R ? ` The Analysis tab suggests building toward ${toU(R.km + 15).toFixed(0)}-${toU(R.km + 25).toFixed(0)} ${U} a week.` : "") + " The plan starts this week." });
+  c.el.append(h("div", { class: "fields" },
+    field("start", `Starting week (${U})`, { min: 1, max: 250, step: 1 }), field("goal", `Goal week (${U})`, { min: 1, max: 250, step: 1 }),
+    field("ramp", "Build per week (%)", { min: 1, max: 20, step: 1 }), field("days", "Run days a week", { min: 1, max: 7, step: 1 }),
+    field("every", "Easier week every N weeks (0 = never)", { min: 0, max: 8, step: 1 }), field("cut", "Easier week size (%)", { min: 50, max: 100, step: 5 })),
+  h("div", { class: "row-btns", style: "margin-top:12px" },
+    h("button", { class: "btn primary", type: "button", onclick: async () => {
+      try { drawPlan(box, await postJSON("/api/plan", { start: (P.plan && P.plan.start) || isoMonday(DATA.meta.today), start_km: toKm(Number(vals.start)), goal_km: toKm(Number(vals.goal)), ramp_pct: Number(vals.ramp), run_days: Number(vals.days), cutback_every: Number(vals.every), cutback_pct: Number(vals.cut) })); }
+      catch (e) { err.textContent = e.message; }
+    } }, "Save plan"),
+    h("button", { class: "btn", type: "button", onclick: () => drawPlan(box, P) }, "Cancel")), err);
+  c.finish();
+}
+
 // ---------- views ----------
 function viewOverview(root) {
   const D = DATA, t = theme(), L = D.load, n = L.days.length;
+  planSection(root);
   root.append(h("h2", null, "What stands out"));
   if (D.insights.length) {
     const box = h("div", { class: "insights" });

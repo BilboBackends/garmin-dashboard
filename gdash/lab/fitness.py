@@ -34,9 +34,27 @@ def segments(runs: pd.DataFrame) -> pd.DataFrame:
             minute, v, hr = seg[0], seg[1], seg[2]
             if 2.0 <= v <= 5.5 and 105 <= hr <= 190:
                 rows.append((r.id, r.start, r.hour, r.doy, r.era, bool(r.strap_paired), bool(r.second_run), minute, v, hr,
-                             seg[3] if len(seg) > 3 else None, seg[4] if len(seg) > 4 else None))
+                             seg[3] if len(seg) > 3 else None, seg[4] if len(seg) > 4 else None,
+                             getattr(r, "temp_c", np.nan), getattr(r, "dew_c", np.nan)))
     return pd.DataFrame(rows, columns=["id", "start", "hour", "doy", "era", "strap", "second", "minute", "v", "hr",
-                                       "power", "cad"])
+                                       "power", "cad", "temp_c", "dew_c"])
+
+
+def heat_index_f(temp_c, dew_c):
+    """Temperature plus dew point in Fahrenheit: the runners' rule of thumb for heat stress
+    (little effect up to about 100, then a growing slowdown)."""
+    return np.asarray(temp_c, float) * 1.8 + 32 + np.asarray(dew_c, float) * 1.8 + 32
+
+
+def _weather_terms(temp_c, dew_c) -> np.ndarray:
+    """Raw (uncentred) weather features; NaN where the run has no weather."""
+    s = heat_index_f(temp_c, dew_c)
+    heat = np.clip(s - 100.0, 0, None) / 10.0
+    cold = np.clip(10.0 - np.asarray(temp_c, float), 0, None) / 5.0
+    return np.column_stack([heat, heat**2 / 10.0, cold])
+
+
+WEATHER_NAMES = ["heat", "heat_sq", "cold"]
 
 
 def _season_terms(doy: np.ndarray, hour: np.ndarray) -> np.ndarray:
@@ -57,10 +75,14 @@ def _time_basis(t_days: np.ndarray, t_max: float) -> tuple[np.ndarray, np.ndarra
     return basis, knots
 
 
-def fit(runs: pd.DataFrame, today: pd.Timestamp, sensor_steps: bool = True, year_fe: bool = False) -> dict:
+def fit(runs: pd.DataFrame, today: pd.Timestamp, sensor_steps: bool = True, year_fe: bool = False,
+        weather: bool = True) -> dict:
     """sensor_steps: estimate a step at the watch change and at the chest-strap start, so the
     curve is not credited with fitness that is really a change of sensor.
-    year_fe: sensitivity run that replaces the smooth fitness curve with one level per year."""
+    year_fe: sensitivity run that replaces the smooth fitness curve with one level per year.
+    weather: use measured temperature and dew point where the runs have them (`temp_c`/`dew_c`
+    columns). Features are centred on the average run, so the curve reads "in your average
+    conditions"; runs without weather get an indicator and no heat adjustment."""
     runs = runs.sort_values("start").copy()
     runs["second_run"] = runs.groupby("date").cumcount() > 0
     seg = segments(runs)
@@ -85,7 +107,16 @@ def fit(runs: pd.DataFrame, today: pd.Timestamp, sensor_steps: bool = True, year
     if not sensor_steps:
         steps = steps[:, :0]
     second = seg["second"].to_numpy(float)
-    X = np.column_stack([basis, hrm, hrm**2, hrm * new_watch, hrd, drift, second, steps, season])
+    wx = _weather_terms(seg["temp_c"], seg["dew_c"])
+    has_wx = ~np.isnan(wx).any(axis=1)
+    use_wx = weather and has_wx.sum() >= 200
+    wx_mean = wx[has_wx].mean(axis=0) if has_wx.any() else np.zeros(wx.shape[1])
+    if use_wx:
+        wxc = np.where(has_wx[:, None], wx - wx_mean, 0.0)
+        wx_cols = np.column_stack([wxc, (~has_wx).astype(float)])
+    else:
+        wx_cols = np.zeros((len(seg), 0))
+    X = np.column_stack([basis, hrm, hrm**2, hrm * new_watch, hrd, drift, second, steps, wx_cols, season])
     y = np.log(seg["v"].to_numpy())
     # Light ridge on the spline's second differences keeps sparse stretches from wobbling.
     nb = basis.shape[1]
@@ -93,15 +124,19 @@ def fit(runs: pd.DataFrame, today: pd.Timestamp, sensor_steps: bool = True, year
     P = np.zeros((X.shape[1], X.shape[1]))
     if not year_fe:
         P[:nb, :nb] = D.T @ D * 2.0
+    # A negligible ridge on the covariates so a column that is all zero (e.g. never two runs in a
+    # day, or no runs without weather) gets a zero coefficient instead of a singular matrix.
+    P[nb:, nb:] += np.eye(X.shape[1] - nb) * 1e-8
     # Each run counts once regardless of how many segments it has.
     w = 1.0 / seg.groupby("id")["id"].transform("count").to_numpy()
     XtW = X.T * w
     beta = np.linalg.solve(XtW @ X + P, XtW @ y)
     resid = y - X @ beta
     step_names = ["step_fr955", "step_strap"] if sensor_steps else []
-    cov_names = ["hrm10", "hrm10_sq", "hrm10_x_fr955", "hrd10", "drift", "second_run"] + step_names + SEASON_NAMES
+    wx_names = WEATHER_NAMES + ["no_weather"] if use_wx else []
+    cov_names = ["hrm10", "hrm10_sq", "hrm10_x_fr955", "hrd10", "drift", "second_run"] + step_names + wx_names + SEASON_NAMES
     coefs = dict(zip(cov_names, beta[nb:]))
-    ns = nb + 6 + len(step_names)  # index where the season terms start
+    ns = nb + 6 + len(step_names) + len(wx_names)  # index where the season terms start
 
     # Season/hour effects expressed relative to the average over the year at 6 am.
     doys = np.arange(1, 366)
@@ -139,8 +174,29 @@ def fit(runs: pd.DataFrame, today: pd.Timestamp, sensor_steps: bool = True, year
         base = _season_terms(np.array([doy]), np.array([6.0])) @ beta[ns:]
         hour_effect[label] = {int(h): float((np.exp(v - base[0]) - 1) * 100) for h, v in zip(hours, vals)}
 
+    weather_out = None
+    if use_wx:
+        bw = np.array([coefs[n] for n in WEATHER_NAMES])
+        effect = lambda t_c, d_c: float((np.exp((_weather_terms([t_c], [d_c])[0] - wx_mean) @ bw) - 1) * 100)
+        # Speed at the same heart rate along "temperature + dew point (F)", against any value of
+        # 100 or below (where the heat terms are zero). The cold term is left out: it depends on
+        # temperature alone and is reported separately.
+        hc = lambda sv: max(sv - 100.0, 0.0) / 10.0
+        heat_curve = {int(sv): float((np.exp(coefs["heat"] * hc(sv) + coefs["heat_sq"] * hc(sv) ** 2 / 10.0) - 1) * 100)
+                      for sv in range(90, 176, 5)}
+        run_wx = seg[has_wx].groupby("id")[["temp_c", "dew_c"]].first()
+        weather_out = {
+            "n_runs": int(run_wx.shape[0]), "n_runs_without": int(seg[~has_wx]["id"].nunique()),
+            "coefs": {n: float(coefs[n]) for n in wx_names}, "heat_curve": heat_curve,
+            "cold_pct_per_5c": float((np.exp(coefs["cold"]) - 1) * 100),
+            "average": {"temp_c": float(run_wx["temp_c"].mean()), "dew_c": float(run_wx["dew_c"].mean())},
+            "examples": {label: effect(t_c, d_c) for label, (t_c, d_c) in {
+                "cool_dry": (12, 4), "mild": (18, 12), "warm_humid": (25, 22), "hot_humid": (29, 24)}.items()},
+        }
+    per_run = per_run.join(seg.groupby("id")[["temp_c", "dew_c"]].first())
+
     ss_tot = float(np.sum(w * (y - np.average(y, weights=w)) ** 2))
-    return {
+    return {"weather": weather_out,
         "segments": seg, "per_run": per_run, "curve": curve, "coefs": coefs,
         "r2": 1 - float(np.sum(w * resid**2)) / ss_tot, "n_segments": len(seg), "n_runs": int(per_run.shape[0]),
         "hr_slope_pct_per_10bpm": float((np.exp(coefs["hrm10"]) - 1) * 100),

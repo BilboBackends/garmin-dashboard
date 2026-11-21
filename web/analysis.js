@@ -84,9 +84,15 @@ async function viewAnalysis(root) {
     h("div", { class: "rec-head" }, h("span", { class: "rec-n" }, String(i + 1)), h("h3", null, r.title), h("span", { class: "conf" }, `Confidence: ${r.confidence}`)),
     h("p", null, r.finding), h("p", { class: "do" }, h("b", null, "What to do: "), r.action))));
 
+  // ---------- experiments ----------
+  root.append(h("h2", null, "Your experiments"),
+    h("p", { class: "lede" }, "Change one thing for 8-12 weeks and see whether your fitness beats what the model expects from the distance you ran. The forecast holds your moderate and hard minutes at their level before the start, so beating it means the change did something your mileage alone does not explain."));
+  const expBox = h("div"); root.append(expBox);
+  experimentsSection(expBox, A, t);
+
   // ---------- fitness curve ----------
   root.append(h("h2", null, "Your aerobic fitness, 2020 to now"),
-    h("p", { class: "lede" }, `Fitness here is the pace you can hold at ${F.ref_hr} bpm in average conditions at 6 am. It comes from ${F.n_segments.toLocaleString()} steady three-minute stretches across ${F.n_runs.toLocaleString()} outdoor runs, with heart rate, time into the run, season and time of day separated out by regression.`));
+    h("p", { class: "lede" }, `Fitness here is the pace you can hold at ${F.ref_hr} bpm in average conditions at 6 am. It comes from ${F.n_segments.toLocaleString()} steady three-minute stretches across ${F.n_runs.toLocaleString()} outdoor runs, with heart rate, time into the run, ${A.conditions.weather ? "measured temperature and dew point, " : ""}season and time of day separated out by regression.`));
   {
     const wk = F.dates.map((d, i) => [d, paceS(F.v[i]), paceS(F.v_uncorrected[i])]).filter((p) => inR(p[0]));
     const pts = F.runs.filter((p) => inR(p[0])).map((p) => [p[0], paceS(p[1]), p[2]]);
@@ -253,16 +259,48 @@ async function viewAnalysis(root) {
   }
 
   // ---------- conditions ----------
-  const C = A.conditions;
+  const C = A.conditions, W = C.weather;
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   root.append(h("h2", null, "Conditions"),
-    h("p", { class: "lede" }, "Your files carry no temperature, so season and time of day stand in for heat and humidity."));
+    h("p", { class: "lede" }, W ? `Temperature and dew point for ${W.n_runs.toLocaleString()} runs come from Open-Meteo's historical weather archive, for the ${W.places} place${W.places > 1 ? "s" : ""} you run regularly. Only those places, rounded to about 10 km, and date ranges were sent; ${W.n_runs_without} runs elsewhere or without GPS are not weather-adjusted.`
+      : "Your files carry no temperature, so season and time of day stand in for heat and humidity."));
   g = h("div", { class: "grid g2" }); root.append(g);
+  if (W) {
+    const cost = (sv) => { const x = Math.max(sv - 100, 0) / 10; return (Math.exp(W.coefs.heat * x + W.coefs.heat_sq * x * x / 10) - 1) * 100; };
+    const tC = (c) => (state.km ? `${num(c)}°C` : `${num(c * 1.8 + 32)}°F`);
+    const typ = Object.entries(W.typical_by_month).map(([m, v]) => [Math.round(v.index_f), +cost(v.index_f).toFixed(2), months[m - 1]]);
+    const o = baseOption(t, { x: "value", item: true, legend: ["Speed at the same heart rate", "Your typical run, by month"], xFmt: (v) => v,
+      yFmt: (v) => `${v}%`, tip: (p) => `${p.value[0]}°F${p.value[2] ? ` · typical ${esc(p.value[2])}` : ""}<br><b>${pct(p.value[1])}</b>` });
+    o.grid.bottom = 22; o.xAxis.min = 90; o.xAxis.max = 175; o.xAxis.name = "Temperature + dew point (°F)"; o._xLabel = "Temp + dew °F";
+    const xs = Array.from({ length: 86 }, (_, i) => 90 + i);
+    o.series = [line("Speed at the same heart rate", xs.map((x) => [x, +cost(x).toFixed(2)]), t.s[0]),
+      dots("Your typical run, by month", typ, t.s[1], { label: { show: true, formatter: (p) => p.value[2], position: "right", color: t.ink2, fontSize: 10 }, labelLayout: { hideOverlap: true } })];
+    chartCard(g, { title: "What heat and humidity cost you", sub: "Speed at the same heart rate against a cool, dry run, by temperature plus dew point in °F (the runners' rule of thumb for heat stress). Dots are your median conditions on runs in each month.", height: 280, xf: (x) => `${x}°F`, vf: (v) => pct(v),
+      note: `Fitted to your own runs, mostly from day-to-day differences within a season. ${num(W.runs_over_150 * 100)}% of your runs were at 150 or above.` }, o);
+    {
+      const c = card(g, { title: "Your running weather by month", sub: "Median conditions during your runs, and what they cost against a cool, dry run." });
+      c.el.append(simpleTable(["Month", "Temp", "Dew point", "Temp + dew (°F)", "Cost", "Runs"],
+        Object.entries(W.typical_by_month).map(([m, v]) => ({ cells: [months[m - 1], tC(v.temp_c), tC(v.dew_c), num(v.index_f), pct(cost(v.index_f)), v.n] }))));
+      c.finish();
+    }
+    {
+      const c = card(g, { title: "What measuring the weather changed", sub: "The same fitness model with and without temperature and dew point." });
+      c.el.append(simpleTable(["", "Without weather", "With weather"], [
+        { cells: ["Unexplained run-to-run spread", `±${num(W.run_sd_without, 2)}%`, `±${num(W.run_sd_with, 2)}%`] },
+        { cells: ["Share of variation explained (R²)", num(W.r2_without, 3), num(W.r2_with, 3)] },
+        { cells: ["Chest-strap step estimate", pct(W.strap_step_without_pct), pct(A.fitness.sensor.strap_pct)] },
+        { cells: ["Slower by early evening in July", pct(W.hour_without.jul["18"]), pct(C.hour.jul["18"])] },
+      ]));
+      c.el.append(h("p", { class: "note" }, "The chest strap went on in July 2024. Without the weather, part of that summer's heat was being read as a sensor change; fitness, run quality and the response model now use the weather-adjusted numbers."));
+      c.finish();
+    }
+  }
   {
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const o = baseOption(t, { x: "category", tip: tip((v) => pct(v), (x) => String(x)), yFmt: (v) => `${v}%` });
     o.xAxis.data = months;
     o.series = [{ name: "Speed at the same heart rate", type: "bar", barMaxWidth: 24, data: months.map((m, i) => { const v = +Number(C.month[String(i + 1)]).toFixed(2); return { value: [m, v], itemStyle: { color: v >= 0 ? t.pos : t.neg, borderRadius: v >= 0 ? [4, 4, 0, 0] : [0, 0, 4, 4] } }; }) }];
-    chartCard(g, { title: "Month of the year, at a 6 am start", sub: "Speed at the same heart rate against your yearly average. Blue is better than average, red worse.", height: 250, xf: (x) => String(x), vf: (v) => pct(v) }, o);
+    chartCard(g, W ? { title: "Month of the year, beyond the weather", sub: "Speed at the same heart rate after that day's temperature and dew point are accounted for. Better in late summer and worse in winter is the signature of heat acclimatisation: the same conditions cost less once you are used to them.", height: 250, xf: (x) => String(x), vf: (v) => pct(v) }
+      : { title: "Month of the year, at a 6 am start", sub: "Speed at the same heart rate against your yearly average. Blue is better than average, red worse.", height: 250, xf: (x) => String(x), vf: (v) => pct(v) }, o);
   }
   {
     const hours = Object.keys(C.hour.jan).map(Number).sort((a, b) => a - b);
@@ -270,7 +308,7 @@ async function viewAnalysis(root) {
     o._xLabel = "Start hour";
     o.xAxis.min = 5; o.xAxis.max = 19; o.xAxis.interval = 2;
     o.series = [line("January", hours.map((hh) => [hh, +C.hour.jan[String(hh)].toFixed(2)]), t.s[0]), line("July", hours.map((hh) => [hh, +C.hour.jul[String(hh)].toFixed(2)]), t.s[1])];
-    chartCard(g, { title: "Start time", sub: "Speed at the same heart rate against a 6 am start.", height: 250, xf: (x) => `${x}:00`, vf: (v) => pct(v), note: `Most of your runs start between 5 and 9 am, so the afternoon end of this line rests on few runs.` }, o);
+    chartCard(g, { title: "Start time", sub: W ? "Speed at the same heart rate against a 6 am start, beyond the measured weather (sun on the road, and your body clock)." : "Speed at the same heart rate against a 6 am start.", height: 250, xf: (x) => `${x}:00`, vf: (v) => pct(v), note: `Most of your runs start between 5 and 9 am, so the afternoon end of this line rests on few runs.` }, o);
   }
 
   // ---------- durability, form, illness ----------
@@ -300,7 +338,7 @@ async function viewAnalysis(root) {
   root.append(h("div", { class: "card" }, h("ul", { class: "plain" },
     h("li", null, "This is one person's observational history, not an experiment. The response model rests on a few dozen four-week blocks; intervals are wide and stated."),
     h("li", null, `The old watch recorded a sample about every 7 seconds from a wrist sensor, the new one every second, later with a chest strap. The step between them (${num(F.sensor.watch_pct, 1)}% and ${num(F.sensor.strap_pct, 1)}%) is estimated from the days they changed, which assumes your fitness did not jump on those days. Both versions of the curve are drawn so you can see how much rides on that.`),
-    h("li", null, "Heat is not measured. If you do something on the same calendar schedule every year, the model would read it as weather."),
+    h("li", null, A.conditions.weather ? "Weather comes from a reanalysis grid about 10 km across, not a sensor on you: shade, sun on the road and wind are not in it. Runs away from your regular places are not weather-adjusted." : "Heat is not measured. If you do something on the same calendar schedule every year, the model would read it as weather."),
     h("li", null, "Intensity is the weak spot: you have done too little hard or fast running for the data to say what it does for you. That is a gap in the evidence, not evidence that it does nothing."),
     h("li", null, "Training load, VDOT and the recovery signal elsewhere in the dashboard are computed here from published formulas. Garmin's VO2 max, performance condition, Body Battery and your RPE ratings are read from fields the watch writes into each file."),
     h("li", null, "Nothing here is medical advice."))));
@@ -346,4 +384,86 @@ function planner(root, A, t) {
     chart.setOption(o);
   }
   draw();
+}
+
+// ---------- experiments ----------
+async function experimentsSection(box, A, t, data) {
+  if (!data) {
+    box.append(h("div", { class: "card empty" }, "Loading experiments…"));
+    try { data = await (await fetch("/api/experiments")).json(); } catch { data = { experiments: [] }; }
+  }
+  if (!box.isConnected) return;
+  box.replaceChildren();
+  const act = async (body) => {
+    try { await experimentsSection(box, A, t, await postJSON("/api/experiments", body)); }
+    catch (e) { alert(e.message); }
+  };
+  data.experiments.forEach((e) => experimentCard(box, e, t, act));
+  experimentForm(box, act, data.experiments.length === 0);
+}
+
+function experimentCard(box, e, t, act) {
+  const r = e.result, U = du(), P = (v) => (v ? `${fmtPace(v)} /${U}` : "–"), paceS = (v) => Math.round(paceSecs(v));
+  const pct = (v, d = 1) => `${v > 0 ? "+" : ""}${Number(v).toFixed(d)}%`;
+  const stop = r ? r.stop : e.start;
+  const c = card(box, { title: e.name, sub: [e.change, `${fmtDate(e.start)} to ${fmtDate(stop)} (${e.weeks} weeks${e.ended ? ", ended early" : ""})`].filter(Boolean).join(" · ") });
+  c.el.classList.add("exp");
+  if (r && !r.finished && !e.ended) c.tools.append(h("button", { class: "link", type: "button", onclick: () => { if (confirm(`End "${e.name}" today?`)) act({ action: "end", id: e.id }); } }, "End now"));
+  c.tools.append(h("button", { class: "link", type: "button", onclick: () => { if (confirm(`Delete "${e.name}"? This cannot be undone.`)) act({ action: "delete", id: e.id }); } }, "Delete"));
+  if (!r) { c.el.append(h("p", { class: "note" }, "Needs the analysis. It runs after every sync.")); c.finish(); return; }
+  if (r.status === "final" || r.status === "running") {
+    c.el.append(h("p", { class: `verdict ${r.verdict}` }, `${r.status === "final" ? "Result" : "So far"}: ${r.verdict_label}.`),
+      h("p", { class: "note", style: "margin-top:2px" }, `Over ${r.status === "final" ? "the last four weeks" : r.days_elapsed >= 28 ? "the last four weeks" : "the runs so far"} (${r.n_judged} runs) you were ${pct(r.diff_pct)} against the forecast. ` +
+        `The margin is ±${num(r.unc_pct, 1)}%: ±${num(r.model_err_pct, 1)}% for the model's usual four-week error and ±${num(r.se_runs_pct, 1)}% for run-to-run noise. Past twice the margin counts as clear.`));
+    const k = h("div", { class: "grid kpis", style: "margin-top:10px" }); c.el.append(k);
+    tile(k, { label: "Measured, last 4 weeks", value: fmtPace(r.measured_now_v), unit: `/${U}`, sub: `pace at ${ANALYSIS.fitness.ref_hr} bpm` });
+    tile(k, { label: "Forecast from your distance", value: fmtPace(r.forecast_now_v), unit: `/${U}`, sub: `started at ${P(r.baseline_v)}` });
+    tile(k, { label: "Difference", value: pct(r.diff_pct), sub: `margin ±${num(r.unc_pct, 1)}%` });
+    tile(k, { label: "Progress", value: `${Math.min(r.days_elapsed, r.days_planned)}`, unit: `of ${r.days_planned} days`, sub: r.finished ? "finished" : `analysis from ${fmtDate(r.analysis_date)}` });
+  }
+  if (r.message) c.el.append(h("p", { class: "note" }, r.message));
+  if (r.before && r.during) {
+    const km2u = (km) => km / (state.km ? 1 : KM_PER_MILE);
+    const row = (label, a, b, f) => ({ cells: [label, f(a), f(b)] });
+    c.el.append(simpleTable(["Per week", "8 weeks before", "During"], [
+      row("Distance", r.before.km, r.during.km, (v) => `${num(km2u(v), 1)} ${U}`),
+      row("Moderate effort", r.before.mod_h, r.during.mod_h, (v) => `${num(v * 60)} min`),
+      row("Hard effort", r.before.hard_h, r.during.hard_h, (v) => `${num(v * 60)} min`),
+      row(`Faster than ${fmtPace(3.7)} /${U}`, r.before.vfast_min, r.during.vfast_min, (v) => `${num(v, 1)} min`),
+    ]));
+  }
+  if (r.forecast && r.forecast.length > 1) {
+    const shift = (iso, n) => { const x = new Date(iso + "T12:00:00"); x.setDate(x.getDate() - n); return x.toISOString().slice(0, 10); };
+    const runs = r.runs || [];
+    const avg = runs.map(([d]) => { const lo = shift(d, 13); const w = runs.filter((x) => x[0] >= lo && x[0] <= d).map((x) => x[1]); return [d, paceS(mean(w))]; });
+    const names = ["Single run", "Measured, 14-day average", "Forecast from your distance"];
+    const o = baseOption(t, { legend: names, yInverse: true, yFmt: (v) => fmtDur(v), tip: tip((v) => `${fmtDur(v)} /${U}`) });
+    o.series = [dots(names[0], runs.map(([d, v, id]) => [d, paceS(v), id]), t.de, { symbolSize: 5, itemStyle: { color: t.de } }),
+      line(names[1], avg, t.s[0]), line(names[2], r.forecast.map(([d, v]) => [d, paceS(v)]), t.s[1], { lineStyle: { width: 2, color: t.s[1], type: "dashed" } })];
+    const div = h("div", { class: "chart", style: "height:260px", role: "img", "aria-label": `${e.name}: measured fitness against forecast` });
+    c.el.append(div);
+    const chart = track(echarts.init(div), div);
+    chart.setOption(o);
+    chart.on("click", (p) => { if (p.seriesIndex === 0 && p.data) openRun(p.data[2]); });
+  }
+  c.finish();
+}
+
+function experimentForm(box, act, open) {
+  const U = du();
+  const wrap = h("div", { class: "exp" }); box.append(wrap);
+  if (!open) { wrap.append(h("button", { class: "btn", type: "button", onclick: () => { wrap.remove(); experimentForm(box, act, true); } }, "Start another experiment")); return; }
+  const vals = { name: "One faster session a week", change: `Hold weekly distance steady and add one faster session, e.g. 5 x 1 km at about ${fmtPace(3.75)} /${U} with 2 minutes easy between.`, start: DATA.meta.today, weeks: 10 };
+  const inp = (key, attrs) => { const el = h(attrs.tag || "input", { id: `ex-${key}`, ...attrs, tag: null }); el.value = vals[key]; el.addEventListener("input", () => { vals[key] = el.value; }); return el; };
+  const err = h("p", { class: "note", role: "alert" });
+  const c = card(wrap, { title: "Start an experiment", sub: "Pick one change and keep everything else as steady as you can, especially distance. Your starting point is set from runs in the four weeks before the start date." });
+  c.el.append(h("div", { class: "fields", style: "display:grid" },
+    h("label", { class: "field", for: "ex-name" }, h("span", null, "Name"), inp("name", { class: "text", maxlength: 80 })),
+    h("label", { class: "field", for: "ex-change" }, h("span", null, "What you are changing"), inp("change", { tag: "textarea", class: "text", rows: 2, maxlength: 400 })),
+    h("div", { class: "fields", style: "margin-top:0" },
+      h("label", { class: "field", for: "ex-start" }, h("span", null, "Start date"), inp("start", { type: "date", class: "text", style: "width:auto" })),
+      h("label", { class: "field", for: "ex-weeks" }, h("span", null, "Length (weeks)"), inp("weeks", { type: "number", class: "num", min: 4, max: 26, step: 1 })))),
+  h("div", { class: "row-btns", style: "margin-top:12px" },
+    h("button", { class: "btn primary", type: "button", onclick: () => { err.textContent = ""; act({ action: "create", name: vals.name, change: vals.change, start: vals.start, weeks: Number(vals.weeks) }); } }, "Start experiment")), err);
+  c.finish();
 }

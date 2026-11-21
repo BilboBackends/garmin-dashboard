@@ -17,7 +17,7 @@ from sklearn.cluster import KMeans
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler
 
-from .. import config
+from .. import config, weather
 from ..store import Store
 from . import dataset, extract, fitness, response
 
@@ -92,6 +92,17 @@ def run(log=print) -> dict:
     store = Store(config.db_path())
     runs, daily, params = dataset.load(store)
     profile = store.get_raw("profile", "current") or {}
+    # Measured temperature and dew point for each run (see gdash/weather.py for what is sent where).
+    try:
+        cache = weather.update(store, runs["date"].min().date(), log=log)
+        wx = weather.for_runs(cache, weather.run_starts(store),
+                              [(int(r_.id), r_.start_utc, float(r_.moving_min) * 60) for r_ in runs.itertuples()])
+        n_places = len(cache.get("active", []))
+    except Exception as exc:
+        log(f"weather skipped: {type(exc).__name__}: {exc}")
+        wx, n_places = {}, 0
+    runs["temp_c"] = runs["id"].map(lambda i: wx.get(i, {}).get("temp_c", np.nan))
+    runs["dew_c"] = runs["id"].map(lambda i: wx.get(i, {}).get("dew_c", np.nan))
     store.close()
     today = pd.Timestamp.today().normalize()
     out: dict = {"generated": datetime.now().isoformat(timespec="seconds"), "today": today,
@@ -104,6 +115,7 @@ def run(log=print) -> dict:
     log("fitness model")
     F = fitness.fit(runs, today)
     F_raw = fitness.fit(runs, today, sensor_steps=False)
+    F_nowx = fitness.fit(runs, today, weather=False)
     step_955, step_strap = F["coefs"]["step_fr955"], F["coefs"]["step_strap"]
     step_total = float(step_955 + step_strap)        # log units; added so old-watch values read in today's terms
     curve = F["curve"] * np.exp(step_total)
@@ -123,6 +135,7 @@ def run(log=print) -> dict:
         "dates": [d for d in weekly.index], "v": weekly.to_numpy(), "v_uncorrected": raw_weekly.reindex(weekly.index).to_numpy(),
         "runs": [[row.start.strftime("%Y-%m-%d"), round(float(row.v_now_terms), 4), int(idx)]
                  for idx, row in per_run.iterrows()],
+        "weather_adjusted": bool(F["weather"]),
         "peak": {"date": curve.idxmax(), "v": float(curve.max()), "v_uncorrected": float(F_raw["curve"].max())},
         "low": {"date": curve.loc["2021-06-01":].idxmin(), "v": float(curve.loc["2021-06-01":].min())},
         "now": {"v": float(curve.iloc[-1]), "v_uncorrected": float(F_raw["curve"].iloc[-1])},
@@ -138,7 +151,22 @@ def run(log=print) -> dict:
             "feel_corr": float(pr_meta["day_effect_pct"].corr(pr_meta["feel"])),
             "vo2_corr_old_watch": float(old["fit"].corr(old["vo2"])), "vo2_months": len(old)},
     }
-    out["conditions"] = {"month": F["month_effect_pct"], "hour": F["hour_effect_pct"],
+    wxo = None
+    if F["weather"]:
+        pr_wx = F["per_run"].dropna(subset=["temp_c"])
+        hi_ = pd.Series(fitness.heat_index_f(pr_wx["temp_c"], pr_wx["dew_c"]), index=pr_wx.index)
+        months_ = pr_wx["start"].dt.month
+        wxo = {**F["weather"], "places": n_places,
+               "r2_with": F["r2"], "r2_without": F_nowx["r2"],
+               "run_sd_with": F["resid_sd_run_pct"], "run_sd_without": F_nowx["resid_sd_run_pct"],
+               "strap_step_without_pct": float((np.exp(F_nowx["coefs"]["step_strap"]) - 1) * 100),
+               "month_without": F_nowx["month_effect_pct"],
+               "hour_without": F_nowx["hour_effect_pct"],
+               "typical_by_month": {int(m): {"temp_c": float(g["temp_c"].median()), "dew_c": float(g["dew_c"].median()),
+                                             "index_f": float(hi_[g.index].median()), "n": int(len(g))}
+                                    for m, g in pr_wx.groupby(months_)},
+               "runs_over_150": float((hi_ >= 150).mean())}
+    out["conditions"] = {"weather": wxo, "month": F["month_effect_pct"], "hour": F["hour_effect_pct"],
                          "second_run_pct": float((np.exp(F["coefs"]["second_run"]) - 1) * 100),
                          "hours_hist": {int(k): int(v) for k, v in r["hour"].astype(int).value_counts().sort_index().items()}}
 
@@ -166,6 +194,10 @@ def run(log=print) -> dict:
                    "vfast_min": float(d.loc[d.index.year == y, "vfast_min"].sum()),
                    "fitness_v": float(curve[curve.index.year == y].mean())} for y, row in by_year.iterrows()],
     }
+
+    # daily training series for the experiment tracker (gdash/experiments.py)
+    out["training_daily"] = {"start": d.index.min(), "km": d["km"].round(3).to_numpy(), "mod_h": d["mod_h"].round(4).to_numpy(),
+                             "hard_h": d["hard_h"].round(4).to_numpy(), "vfast_min": d["vfast_min"].round(2).to_numpy()}
 
     # ---------------- training response ----------------
     log("training response model")
@@ -588,12 +620,36 @@ def recommendations(o: dict) -> list[dict]:
     full = {"Mon": "Monday", "Tue": "Tuesday", "Wed": "Wednesday", "Thu": "Thursday", "Fri": "Friday", "Sat": "Saturday", "Sun": "Sunday"}
     worst_day, best_day = full[worst["label"]], full[best["label"]]
     hour = o["conditions"]["hour"]["jul"]
+    wx = o["conditions"].get("weather")
+    if wx:
+        hc, ex = wx["heat_curve"], wx["examples"]
+        tm = wx["typical_by_month"]
+        hot_m = max(tm, key=lambda m_: tm[m_]["index_f"])
+        mon = {"1": "January", "2": "February", "3": "March", "4": "April", "5": "May", "6": "June", "7": "July",
+               "8": "August", "9": "September", "10": "October", "11": "November", "12": "December"}
+        temp = lambda c: f"{c * 1.8 + 32:.0f}°F" if st else f"{c:.0f}°C"
+        acc = o["conditions"]["month"]
+        out.append({
+            "title": "Heat and humidity cost you more than anything you control on the day",
+            "confidence": "High",
+            "finding": f"With measured temperature and dew point for {wx['n_runs']:,} runs, speed at the same heart rate is unaffected until "
+                       f"temperature plus dew point passes about 100°F, then falls fast: {hc['130']:+.1f}% at 130, {hc['150']:+.1f}% at 150 and "
+                       f"{hc['170']:+.1f}% at 170. A typical {mon[hot_m]} start for you ({temp(tm[hot_m]['temp_c'])}, dew point "
+                       f"{temp(tm[hot_m]['dew_c'])}) sits at {tm[hot_m]['index_f']:.0f}. Allowing for the weather also shows acclimatisation: "
+                       f"the same conditions cost about {max(acc.values()) - min(acc.values()):.0f}% less in late summer than in winter. "
+                       f"Adding weather to the model cut the unexplained run-to-run spread from {wx['run_sd_without']:.1f}% to {wx['run_sd_with']:.1f}%.",
+            "action": "Judge a run against its weather, not its pace: this page's fitness and run-quality numbers now do that for you. On a "
+                      "humid morning, run by heart rate and let the pace go; on the first hot days of spring, expect the worst of it.",
+        })
     out.append({
-        "title": "When you run matters more than the season",
+        "title": "When you run matters more than the season" if not wx else "Start time still matters after the weather",
         "confidence": "Medium",
-        "finding": f"At your usual 6 am start the gap between your best month and your worst is only about "
-                   f"{max(o['conditions']['month'].values()) - min(o['conditions']['month'].values()):.0f}%. Time of day is larger: about "
-                   f"{abs(hour['10']):.0f}% slower at the same heart rate by 10 am and {abs(hour['18']):.0f}% by early evening. "
+        "finding": (f"Beyond the measured weather, a July run is about {abs(hour['10']):.0f}% slower at the same heart rate by 10 am and "
+                    f"{abs(hour['18']):.0f}% by early evening than at 6 am (sun and road heat the weather station does not see, and your "
+                    "body clock). " if wx else
+                    f"At your usual 6 am start the gap between your best month and your worst is only about "
+                    f"{max(o['conditions']['month'].values()) - min(o['conditions']['month'].values()):.0f}%. Time of day is larger: about "
+                    f"{abs(hour['10']):.0f}% slower at the same heart rate by 10 am and {abs(hour['18']):.0f}% by early evening. ") +
                    f"{worst_day} is your weakest day ({worst['mean']:+.1f}%) and {best_day} your strongest ({best['mean']:+.1f}%).",
         "action": f"Compare like with like: never judge fitness from a late run. Where you have the choice, put a key session on "
                   f"{best_day} rather than {worst_day}.",

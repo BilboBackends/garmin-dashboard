@@ -9,7 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import analytics, config
+from datetime import date
+
+from . import analytics, config, experiments, plan
 from .store import Store
 
 
@@ -62,6 +64,57 @@ class App:
         threading.Thread(target=work, daemon=True).start()
         return True
 
+    # ---- experiments and weekly plan (small JSON files beside the database) ----
+    def _analysis(self) -> dict | None:
+        path = self.db_path.parent / "analysis.json"
+        if self.demo or not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def experiments(self) -> dict:
+        items = experiments.load(experiments.path(self.db_path.parent, self.demo))
+        A = self._analysis()
+        out = []
+        for e in sorted(items, key=lambda x: x["start"], reverse=True):
+            try:
+                result = experiments.evaluate(e, A) if A else None
+            except Exception as exc:  # an old analysis file may lack a field; say so instead of failing
+                result = {"status": "error", "message": f"Could not evaluate ({type(exc).__name__}). Run Sync now to refresh the analysis."}
+            out.append({**e, "result": result})
+        return {"experiments": out, "analysis": bool(A)}
+
+    def change_experiments(self, body: dict) -> dict:
+        with self.lock:
+            file = experiments.path(self.db_path.parent, self.demo)
+            items = experiments.load(file)
+            action = body.get("action")
+            if action == "create":
+                experiments.create(items, body.get("name"), body.get("change"), body.get("start") or date.today().isoformat(),
+                                   body.get("weeks", 10))
+            elif action == "end":
+                experiments.end(items, int(body["id"]))
+            elif action == "delete":
+                items = experiments.delete(items, int(body["id"]))
+            else:
+                raise ValueError("unknown action")
+            experiments.save(file, items)
+        return self.experiments()
+
+    def plan(self) -> dict:
+        p = plan.load(plan.path(self.db_path.parent, self.demo))
+        if not p:
+            return {"plan": None}
+        store = Store(self.db_path)
+        try:
+            return {"plan": p, "status": plan.status(p, store)}
+        finally:
+            store.close()
+
+    def change_plan(self, body: dict) -> dict:
+        with self.lock:
+            plan.save(plan.path(self.db_path.parent, self.demo), None if body.get("clear") else plan.validate(body))
+        return self.plan()
+
 
 def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     web_root = config.WEB_DIR.resolve()
@@ -81,7 +134,17 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
         def _json(self, payload, status: int = 200) -> None:
             self._send(status, json.dumps(payload, separators=(",", ":")).encode(), "application/json")
 
+        def _local_host(self) -> bool:
+            """Refuse requests addressed to any other name (blocks DNS-rebinding pages from reading the data)."""
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True
+            self._json({"error": "forbidden host"}, 403)
+            return False
+
         def do_GET(self) -> None:
+            if not self._local_host():
+                return
             url = urlparse(self.path)
             try:
                 if url.path == "/api/dashboard":
@@ -108,6 +171,10 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                         store.close()
                 elif url.path == "/api/sync":
                     self._json(app.sync_state)
+                elif url.path == "/api/experiments":
+                    self._json(app.experiments())
+                elif url.path == "/api/plan":
+                    self._json(app.plan())
                 elif url.path == "/api/analysis":
                     path = app.db_path.parent / "analysis.json"
                     if app.demo or not path.exists():
@@ -120,15 +187,36 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
 
         def do_POST(self) -> None:
-            # Only same-origin pages may trigger a sync.
+            if not self._local_host():
+                return
+            # Only same-origin pages may trigger a sync or change saved settings.
             origin = self.headers.get("Origin", "")
             host = self.headers.get("Host", "")
             if origin and origin not in (f"http://{host}",):
                 self._json({"error": "forbidden"}, 403)
-            elif urlparse(self.path).path == "/api/sync":
+                return
+            route = urlparse(self.path).path
+            if route == "/api/sync":
                 self._json({"started": app.start_sync(), "demo": app.demo})
-            else:
+                return
+            if route not in ("/api/experiments", "/api/plan"):
                 self._json({"error": "not found"}, 404)
+                return
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                self._json({"error": "expected application/json"}, 415)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 100_000:
+                    raise ValueError("request too large")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                if not isinstance(body, dict):
+                    raise ValueError("expected a JSON object")
+                self._json(app.change_experiments(body) if route == "/api/experiments" else app.change_plan(body))
+            except (ValueError, KeyError, TypeError) as exc:
+                self._json({"error": str(exc) or type(exc).__name__}, 400)
+            except Exception as exc:
+                self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
 
         def _static(self, path: str) -> None:
             rel = "index.html" if path in ("", "/") else path.lstrip("/")

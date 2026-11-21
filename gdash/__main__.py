@@ -56,16 +56,64 @@ def cmd_probe(args) -> None:
     print(f"shapes written to {out}")
 
 
+def _file_logger(path):
+    """Print and append to a log file (the scheduled task runs without a console)."""
+    from datetime import datetime
+
+    if path.exists() and path.stat().st_size > 1_000_000:   # keep it small: start over past ~1 MB
+        path.write_text("", encoding="utf-8")
+
+    def log(line: str) -> None:
+        print(line)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {line}\n")
+    return log
+
+
 def cmd_sync(args) -> None:
     from .sync import run_sync
 
+    log = _file_logger(config.data_dir() / "autosync.log") if args.log else print
     store = Store(config.db_path())
+    ok = False
     try:
-        run_sync(store, since=date.fromisoformat(args.since) if args.since else None,
-                 detail_days=args.detail_days, fit_which=args.files, fit_limit=args.file_limit,
-                 full=args.full)
+        log("sync started")
+        ok = run_sync(store, since=date.fromisoformat(args.since) if args.since else None,
+                      detail_days=args.detail_days, fit_which=args.files, fit_limit=args.file_limit,
+                      full=args.full, log=log)
+    except BaseException as exc:  # includes SystemExit for a missing key: record it before exiting
+        log(f"sync failed: {exc}")
+        raise
     finally:
         store.close()
+    log("sync finished" if ok else "sync stopped early (rate limit); the next run resumes")
+    if args.analyze and ok:
+        from .lab import study
+
+        try:
+            study.run(log=lambda line: log(f"analysis: {line}"))
+        except Exception as exc:
+            log(f"analysis failed: {type(exc).__name__}: {exc}")
+            raise SystemExit(1)
+
+
+def cmd_open(args) -> None:
+    """Open the dashboard, starting the server only if one is not already running."""
+    import urllib.request
+    import webbrowser
+
+    url = f"http://127.0.0.1:{args.port}/"
+    try:
+        with urllib.request.urlopen(url + "api/sync", timeout=2) as resp:
+            if resp.status == 200:
+                webbrowser.open(url)
+                print(f"Dashboard already running at {url}")
+                return
+    except OSError:
+        pass
+    from .server import serve
+
+    serve(config.db_path(), port=args.port, open_browser=True)
 
 
 def cmd_reprocess(args) -> None:
@@ -135,7 +183,13 @@ def main() -> None:
                    help="which activity files to download; default all")
     p.add_argument("--file-limit", type=int, help="download at most this many files per pass")
     p.add_argument("--full", action="store_true", help="re-walk the whole activity list")
+    p.add_argument("--analyze", action="store_true", help="re-run the Analysis study after a successful sync")
+    p.add_argument("--log", action="store_true", help="also append progress to autosync.log in the data folder")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("open", help="open the dashboard, starting the server if it is not running")
+    p.add_argument("--port", type=int, default=8765)
+    p.set_defaults(func=cmd_open)
 
     p = sub.add_parser("serve", help="open the dashboard")
     p.add_argument("--demo", action="store_true", help="use generated demo data")

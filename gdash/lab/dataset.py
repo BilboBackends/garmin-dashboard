@@ -19,7 +19,7 @@ LAB_KEYS = ["product", "strap_paired", "vo2", "vo2_b", "vo2_profile", "recovery_
             "bout_n", "bout_s", "bout_v", "bout_longest_s", "bout_hr_peak", "stride_n", "pace_cv_lab",
             "pc_first", "pc_first_min", "pc_early", "pc_end", "pc_min", "pc_mean", "bb_start", "bb_end",
             "wrist_minus_hr", "wrist_abs_diff", "gct", "vo", "vr", "step_mm", "power", "cadence",
-            "hr_p95", "m79_f15", "m79_f38", "m79_f9", "m499_f0", "te_aerobic", "te_anaerobic"]
+            "hr_p95", "m79_f15", "m79_f38", "m79_f9", "m499_f0", "te_aerobic", "te_anaerobic", "start_utc"]
 
 
 def load(store: Store, today: date | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:

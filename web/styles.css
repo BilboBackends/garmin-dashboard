@@ -176,3 +176,23 @@ input.num {
 }
 pre { background: var(--page); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; overflow-x: auto; font-size: 13px; }
 ul.plain { margin: 0; padding-left: 18px; color: var(--ink2); display: grid; gap: 6px; max-width: 90ch; }
+
+/* weekly plan and experiments */
+.row-btns { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.daystrip { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin: 12px 0; }
+.daystrip > div { border: 1px solid var(--border); border-radius: 8px; padding: 6px 4px; text-align: center; background: var(--surface); }
+.daystrip span { display: block; font-size: 11px; color: var(--muted); }
+.daystrip b { display: block; font-size: 15px; min-height: 20px; }
+.daystrip .ran { border-color: var(--s1); }
+.daystrip .today { outline: 2px solid var(--ink2); outline-offset: -1px; }
+.daystrip .future b { color: var(--muted); }
+.plan .insights { margin-bottom: 12px; }
+.plan .chart, .exp .chart { margin-top: 4px; }
+.exp { margin-top: 14px; }
+.exp .verdict { font-weight: 650; }
+.exp .verdict.beat, .exp .verdict.ahead { color: var(--good-text); }
+.exp .verdict.short, .exp .verdict.behind { color: var(--crit); }
+input.text, textarea.text {
+  padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
+  color: var(--ink); font: inherit; font-size: 14px; width: min(100%, 520px);
+}
