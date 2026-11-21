@@ -66,7 +66,7 @@ private val DAY_FMT = DateTimeFormatter.ofPattern("EEE d MMM")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(onEdit: (String?, LocalDate) -> Unit, onSettings: () -> Unit) {
+fun HomeScreen(onEdit: (String?, LocalDate) -> Unit, onSettings: () -> Unit, onDashboard: () -> Unit) {
     val workouts by Repo.workouts.collectAsState()
     val status by Repo.status.collectAsState()
     val units by Repo.units.collectAsState()
@@ -87,6 +87,11 @@ fun HomeScreen(onEdit: (String?, LocalDate) -> Unit, onSettings: () -> Unit) {
             item {
                 SyncCard(status.paired, status.running, status.lastSyncAt, status.message, Repo.pendingCount(),
                     onSync = { scope.launch { Sync.syncNow(ctx) } }, onSetup = onSettings)
+            }
+            if (Sync.dashboardUrl() != null) {
+                item {
+                    Button(onClick = onDashboard, modifier = Modifier.fillMaxWidth()) { Text("Running & health dashboard") }
+                }
             }
             if (draft != null) {
                 item {

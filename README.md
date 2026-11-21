@@ -98,6 +98,19 @@ not already running. Close that window to stop the server.
   SDK (`android\local.properties` points at it). The build output goes to
   `%LOCALAPPDATA%\GarminDash-build`, outside OneDrive, whose syncing locks files
   mid-build.
+- **Away from home (Tailscale)**: with Tailscale signed in to the same account
+  on the PC and the phone (or laptop), the dashboard is also served on the
+  PC's Tailscale address (`http://<pc>.<tailnet>.ts.net:8765`) and the app syncs
+  through it when the home address does not answer. Each sync tells the app
+  the PC's addresses, and the app shows an **Open the full dashboard** button.
+  The app's **Running & health dashboard** button opens it inside the app; the
+  page has a phone layout below 700 px wide (pinned, swipeable tab strip,
+  tables that scroll sideways with the first column fixed).
+  Only devices on your Tailscale account can reach it; `serve --no-tailscale`
+  turns it off. `scripts\allow-phone-sync.ps1` allows port 8765 from Tailscale
+  addresses only, and `scripts\setup-windows.ps1 -AtBoot` (admin) starts the
+  server at boot and runs both tasks without you signed in, so a restart while
+  you are away does not take it down.
 - **Daily log** (Strength tab and the app's home screen): tick a night out
   (late, with drinks) on the evening it happened, and log body weight. Nights
   out and the day after are kept out of the lifting comparisons and shown as

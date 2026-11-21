@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,8 @@ from .store import Store
 
 
 class App:
+    port = 8765
+
     def __init__(self, db_path: Path, demo: bool) -> None:
         self.db_path = db_path
         self.demo = demo
@@ -154,12 +157,17 @@ class App:
             data = strength.load(file)
             result = strength.merge(data, changes, int(body.get("since") or 0), day_changes)
             strength.save(file, data)
+        # where else the phone can reach this PC: home addresses and, when running, Tailscale
+        ts = phone.tailscale()
+        result["addresses"] = phone.lan_addresses() + ([ts["ip"]] if ts else [])
+        result["dashboard_url"] = f"http://{ts['name'] or ts['ip']}:{self.port}/" if ts else None
         result["known_exercises"] = sorted({e["name"] for w in data["workouts"] for e in w["exercises"]} | set(strength.REGIONS))
         return result
 
     def phone_info(self) -> dict:
         svc = self.phone_service
-        return {"devices": self.pairing.devices(), "code": self.pairing.code_info(), "port": phone.PORT,
+        ts = phone.tailscale()
+        return {"devices": self.pairing.devices(), "code": self.pairing.code_info(), "port": phone.PORT, "tailscale": ts,
                 "addresses": phone.lan_addresses(), "running": bool(svc and svc.httpd), "error": svc.error if svc else None}
 
     def change_phone(self, body: dict) -> dict:
@@ -200,9 +208,15 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
 
         def _local_host(self) -> bool:
             """Refuse requests addressed to any other name (blocks DNS-rebinding pages from reading the data)."""
-            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower().rstrip(".")
             if host in ("127.0.0.1", "localhost", "::1"):
                 return True
+            # Over Tailscale (only on the tailnet listener): this PC's tailnet address or names.
+            if getattr(self.server, "tailnet", False):
+                ts = phone.tailscale() or {}
+                names = {ts.get("ip"), ts.get("name"), (ts.get("name") or "").split(".")[0], socket.gethostname().lower()}
+                if host in {n.lower() for n in names if n}:
+                    return True
             self._json({"error": "forbidden host"}, 403)
             return False
 
@@ -311,10 +325,48 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class TailnetDashboard:
+    """Also serves the dashboard on this PC's Tailscale address, so your own devices can open it
+    from anywhere. Nothing else can reach that address: Tailscale only routes traffic between
+    devices signed in to your account. Waits for Tailscale if it starts after the dashboard."""
+
+    def __init__(self, app: "App", port: int) -> None:
+        self.app, self.port = app, port
+        self.httpd: ThreadingHTTPServer | None = None
+        self.stopped = threading.Event()
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        while not self.stopped.is_set():
+            if self.httpd is None:
+                phone._ts_cache["at"] = 0
+                ts = phone.tailscale()
+                if ts:
+                    try:
+                        self.httpd = ThreadingHTTPServer((ts["ip"], self.port), make_handler(self.app))
+                        self.httpd.tailnet = True
+                        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+                    except OSError:
+                        self.httpd = None
+            self.stopped.wait(30)
+
+    def stop(self) -> None:
+        self.stopped.set()
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+
 def serve(db_path: Path, *, demo: bool = False, port: int = 8765, open_browser: bool = True,
-          phone_sync: bool = True) -> None:
+          phone_sync: bool = True, tailnet: bool = True) -> None:
     app = App(db_path, demo)
+    app.port = port
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    remote = TailnetDashboard(app, port) if tailnet and not demo else None
+    if remote:
+        remote.start()
     url = f"http://127.0.0.1:{port}/"
     print(f"Dashboard running at {url}  (Ctrl+C to stop)")
     if phone_sync and not demo:
@@ -333,4 +385,6 @@ def serve(db_path: Path, *, demo: bool = False, port: int = 8765, open_browser: 
     finally:
         if app.phone_service:
             app.phone_service.stop()
+        if remote:
+            remote.stop()
         server.server_close()

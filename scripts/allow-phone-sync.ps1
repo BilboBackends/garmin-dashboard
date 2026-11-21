@@ -8,6 +8,8 @@
   * Adds two inbound firewall rules, for Private networks only:
       - TCP 8766: the dashboard's phone-sync service (needs the phone's key for anything useful)
       - UDP 5353: mDNS, so the app can find the PC by itself
+  and one for Tailscale addresses only (100.64.0.0/10), on any network type:
+      - TCP 8765: the full dashboard, for your own devices signed in to your Tailscale account
   Safe to run again. -Undo removes the rules (the network stays Private).
 
 .EXAMPLE
@@ -23,6 +25,8 @@ $rules = @(
   @{ Name = "Garmin dashboard phone discovery (mDNS UDP 5353)"; Protocol = "UDP"; Port = 5353 }
 )
 try {
+  $tsRule = "Garmin dashboard over Tailscale (TCP 8765)"
+  Get-NetFirewallRule -DisplayName $tsRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   foreach ($r in $rules) { Get-NetFirewallRule -DisplayName $r.Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule }
   if ($Undo) { Say "Removed the phone-sync firewall rules."; return }
 
@@ -40,6 +44,9 @@ try {
       -Profile Private -Description "Lets the Lift Log phone app sync with the Garmin dashboard on this PC." | Out-Null
     Say "Allowed inbound $($r.Protocol) $($r.Port) on Private networks."
   }
+  New-NetFirewallRule -DisplayName $tsRule -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 `
+    -RemoteAddress 100.64.0.0/10 -Profile Any -Description "Lets your own Tailscale devices open the Garmin dashboard on this PC." | Out-Null
+  Say "Allowed inbound TCP 8765 from Tailscale addresses only."
   Say "OK"
 } catch {
   Say "FAILED: $($_.Exception.Message)"

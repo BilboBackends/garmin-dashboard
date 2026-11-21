@@ -75,13 +75,23 @@ object Sync {
         http("http://$host/phone/hello", null, null, 2500).let { it.code == 200 && it.body.optString("app") == "gdash" }
     }.getOrDefault(false)
 
-    /** Find the PC: typed address, then the last address that worked, then network discovery. */
+    /**
+     * Find the PC: typed address, then the last address that worked, then the other addresses the
+     * PC reported (home network and Tailscale, so it is found away from home), then discovery.
+     */
     private suspend fun findPc(context: Context): String? = withContext(Dispatchers.IO) {
         val s = Repo.status.value
         s.manualHost?.takeIf { it.isNotBlank() }?.let { return@withContext normalise(it).takeIf(::isDashboard) }
         s.lastHost?.let { if (isDashboard(it)) return@withContext it }
+        knownAddresses().filter { it != s.lastHost }.firstOrNull(::isDashboard)?.let { return@withContext it }
         discover(context)?.takeIf(::isDashboard)
     }
+
+    private fun knownAddresses(): List<String> =
+        (Repo.prefs.getString("pc_addresses", "") ?: "").split(",").filter { it.isNotBlank() }.map(::normalise)
+
+    /** The full dashboard over Tailscale, when the PC has reported one. */
+    fun dashboardUrl(): String? = Repo.prefs.getString("dashboard_url", null)
 
     private suspend fun discover(context: Context): String? {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -196,6 +206,10 @@ object Sync {
         Repo.applySync(sent, incoming, rejected)
         val dayChanges = reply.body.optJSONArray("day_changes") ?: JSONArray()
         Repo.applyDaySync(sentDays, (0 until dayChanges.length()).map { DayLog.fromJson(dayChanges.getJSONObject(it), pending = false) })
+        reply.body.optJSONArray("addresses")?.let { arr ->
+            Repo.prefs.edit().putString("pc_addresses", (0 until arr.length()).joinToString(",") { arr.getString(it) }).apply()
+        }
+        Repo.prefs.edit().putString("dashboard_url", reply.body.optString("dashboard_url").takeIf { it.startsWith("http") }).apply()
         reply.body.optJSONArray("known_exercises")?.let { arr ->
             Repo.prefs.edit().putStringSet("known_exercises", (0 until arr.length()).map { arr.getString(it) }.toSet()).apply()
         }

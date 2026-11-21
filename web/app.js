@@ -75,13 +75,16 @@ function card(parent, { title, sub, note }) {
   return { el, tools, finish() { if (footer) el.append(footer); } };
 }
 
+const PHONE = () => matchMedia("(max-width: 700px)").matches;
+
 function baseOption(t, o = {}) {
   return {
     animation: false,
     textStyle: { fontFamily: 'system-ui, -apple-system, "Segoe UI", sans-serif', color: t.ink2 },
     grid: { left: 6, right: 18, top: o.legend ? 34 : 14, bottom: 4, containLabel: true },
     legend: o.legend ? {
-      top: 0, left: 0, itemWidth: 14, itemHeight: 8, icon: "roundRect", data: o.legend,
+      type: PHONE() ? "scroll" : "plain", pageIconSize: 11, pageTextStyle: { color: t.muted },
+      top: 0, left: 0, right: 0, itemWidth: 14, itemHeight: 8, icon: "roundRect", data: o.legend,
       textStyle: { color: t.ink2, fontSize: 12 }, inactiveColor: t.de,
     } : undefined,
     tooltip: {
@@ -822,7 +825,19 @@ async function viewExplore(root) {
 }
 
 // ---------- shell ----------
+/** Body weight follows the unit setting: kg with km, lb with miles. */
+function applyWeightUnit() {
+  const H = DATA && DATA.health;
+  if (!H || !(H.weight || H._weight_kg)) return;
+  if (!H._weight_kg) H._weight_kg = H.weight;
+  const src = H._weight_kg, f = state.km ? 1 : 1 / 0.45359237;
+  const conv = (v) => (v == null ? v : Array.isArray(v) ? v.map(conv) : typeof v === "number" ? +(v * f).toFixed(2) : v);
+  H.weight = { ...src, unit: state.km ? "kg" : "lb" };
+  for (const k of ["values", "avg7", "base", "lo", "hi", "latest", "latest_avg7", "latest_base"]) if (k in src) H.weight[k] = conv(src[k]);
+}
+
 function render() {
+  applyWeightUnit();
   sizeWatch.disconnect();
   charts.forEach((c) => c.dispose());
   charts = [];
@@ -830,6 +845,8 @@ function render() {
   root.replaceChildren();
   writeHash();
   document.querySelectorAll("#tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === state.tab)));
+  const sel = document.querySelector('#tabs button[aria-selected="true"]'), strip = document.getElementById("tabs");
+  if (sel && strip.scrollWidth > strip.clientWidth) strip.scrollLeft = sel.offsetLeft - (strip.clientWidth - sel.offsetWidth) / 2;
   document.querySelectorAll("#range button").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.v) === state.range)));
   document.querySelectorAll("#units button").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.v === "km") === state.km)));
   if (!DATA) { root.append(h("div", { class: "card empty" }, "Loading…")); return; }
@@ -890,7 +907,8 @@ function init() {
   document.getElementById("sync").addEventListener("click", async () => { await fetch("/api/sync", { method: "POST" }); pollSync(); });
   readHash();
   window.addEventListener("hashchange", () => { readHash(); render(); });
-  window.addEventListener("error", (e) => { const b = document.getElementById("banner"); b.hidden = false; b.textContent = `Dashboard error: ${e.message} (${String(e.filename).split("/").pop()}:${e.lineno})`; });
+  window.addEventListener("error", (e) => { if (/ResizeObserver loop/.test(e.message || "")) return;   // harmless browser notice
+    const b = document.getElementById("banner"); b.hidden = false; b.textContent = `Dashboard error: ${e.message} (${String(e.filename).split("/").pop()}:${e.lineno})`; });
   window.addEventListener("unhandledrejection", (e) => { const b = document.getElementById("banner"); b.hidden = false; b.textContent = `Dashboard error: ${e.reason && e.reason.message || e.reason}`; });
   let timer; window.addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(() => charts.forEach((c) => c.resize()), 120); });
   render(); load(); pollSync();

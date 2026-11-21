@@ -19,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import dev.gdash.lift.ui.DashboardScreen
 import dev.gdash.lift.ui.EditorScreen
 import dev.gdash.lift.ui.HomeScreen
 import dev.gdash.lift.ui.SettingsScreen
@@ -39,16 +40,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** Screens are kept as a small back stack of strings: "home", "settings", "edit:<uuid>|<date>". */
+/** Screens are kept as a small back stack of strings: "home", "settings", "dashboard", "edit:<uuid>|<date>". */
 @Composable
 fun App() {
     var stack by rememberSaveable { mutableStateOf(listOf("home")) }
     val push = { s: String -> stack = stack + s }
     val pop = { if (stack.size > 1) stack = stack.dropLast(1) }
-    BackHandler(enabled = stack.size > 1 && !stack.last().startsWith("edit:")) { pop() }
+    BackHandler(enabled = stack.size > 1 && !stack.last().startsWith("edit:") && stack.last() != "dashboard") { pop() }
     val top = stack.last()
     when {
         top == "settings" -> SettingsScreen(onBack = pop)
+        top == "dashboard" -> Sync.dashboardUrl()?.let { DashboardScreen(it, isSystemInDarkTheme(), onBack = pop) } ?: pop()
         top.startsWith("edit:") -> {
             val (uuid, date) = top.removePrefix("edit:").split("|")
             EditorScreen(uuid = uuid.ifEmpty { null }, startDate = LocalDate.parse(date), onDone = pop)
@@ -56,6 +58,7 @@ fun App() {
         else -> HomeScreen(
             onEdit = { uuid, date -> push("edit:${uuid ?: ""}|$date") },
             onSettings = { push("settings") },
+            onDashboard = { push("dashboard") },
         )
     }
 }

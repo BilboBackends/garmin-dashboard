@@ -145,7 +145,8 @@ def cmd_serve(args) -> None:
             generate(store)
         finally:
             store.close()
-    serve(path, demo=args.demo, port=args.port, open_browser=not args.no_browser, phone_sync=not args.no_phone)
+    serve(path, demo=args.demo, port=args.port, open_browser=not args.no_browser, phone_sync=not args.no_phone,
+          tailnet=not args.no_tailscale)
 
 
 def cmd_status(args) -> None:
@@ -197,6 +198,7 @@ def main() -> None:
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--no-phone", action="store_true", help="do not start the phone-app sync service")
+    p.add_argument("--no-tailscale", action="store_true", help="do not also serve the dashboard on this PC's Tailscale address")
     p.set_defaults(func=cmd_serve)
 
     sub.add_parser("probe", help="test the API key and record response shapes").set_defaults(func=cmd_probe)

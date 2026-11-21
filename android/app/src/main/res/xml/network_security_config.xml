@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The app only ever talks to the dashboard PC on the home network, over plain HTTP. -->
+<!-- The app only talks to your dashboard PC, over plain HTTP: on the home network, or through
+     Tailscale, which encrypts traffic between your own devices itself. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

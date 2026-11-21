@@ -12,6 +12,10 @@ random values; only their SHA-256 hashes are stored (in phone.json in the data f
 device can be removed from the dashboard at any time. The PC announces itself on the network
 (mDNS / DNS-SD, service type _gdash._tcp) so the phone finds it without an IP address.
 
+Away from home the phone reaches the same listener through Tailscale (a private network of your own
+devices, encrypted end to end): each sync tells the phone the PC's Tailscale address, and the app
+tries it when the home address does not answer.
+
 Traffic is plain HTTP on the home network. The key is sent with each sync, so anyone able to
 watch your Wi-Fi traffic could copy it; on a home network with WPA2/WPA3 that is an acceptable
 trade-off for now (HTTPS with a pinned certificate is a possible later step).
@@ -21,9 +25,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
+import os
 import secrets
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -110,8 +118,52 @@ class Pairing:
             self._save()
 
 
+TAILNET = ipaddress.ip_network("100.64.0.0/10")      # the range Tailscale assigns addresses from
+_ts_cache: dict = {"at": 0.0, "value": None}
+
+
+def _is_tailnet(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip) in TAILNET
+    except ValueError:
+        return False
+
+
+def tailscale() -> dict | None:
+    """This PC's Tailscale address and name, or None when Tailscale is not running.
+    {"ip": "100.x.y.z", "name": "machine.tailnet.ts.net" or None}. Cached for a minute."""
+    if time.time() - _ts_cache["at"] < 60:
+        return _ts_cache["value"]
+    value = None
+    exe = shutil.which("tailscale") or next((str(c) for c in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscale.exe",)
+                                              if c.exists()), None)
+    if exe:
+        try:
+            out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            st = json.loads(out.stdout or "{}")
+            me = st.get("Self") or {}
+            ips = [ip for ip in me.get("TailscaleIPs") or [] if _is_tailnet(ip)]
+            if st.get("BackendState") == "Running" and ips:
+                value = {"ip": ips[0], "name": (me.get("DNSName") or "").rstrip(".") or None}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if value is None:      # no CLI: look for a tailnet address on this machine
+        ip = next((a for a in _all_addresses() if _is_tailnet(a)), None)
+        value = {"ip": ip, "name": None} if ip else None
+    _ts_cache.update(at=time.time(), value=value)
+    return value
+
+
+def _all_addresses() -> list[str]:
+    try:
+        return socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        return []
+
+
 def lan_addresses() -> list[str]:
-    """IPv4 addresses a phone on the same network could use."""
+    """IPv4 addresses a phone on the same home network could use (not the Tailscale one)."""
     found = []
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -120,12 +172,12 @@ def lan_addresses() -> list[str]:
     except OSError:
         pass
     try:
-        for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+        for ip in _all_addresses():
             if ip not in found and not ip.startswith(("127.", "169.254.")):
                 found.append(ip)
     except OSError:
         pass
-    return found
+    return [ip for ip in found if not _is_tailnet(ip)]
 
 
 def make_handler(pairing: Pairing, sync: Callable[[dict], dict]) -> type[BaseHTTPRequestHandler]:
