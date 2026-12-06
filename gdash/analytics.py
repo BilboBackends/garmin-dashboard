@@ -824,7 +824,8 @@ def build(store: Store, today: date | None = None) -> dict:
         "meta": {
             "today": today.isoformat(), "demo": store.get_state("demo") == "1",
             "statute": str((store.get_raw("profile", "current") or {}).get("measurementSystem", "")).startswith("statute"),
-            "last_sync": store.get_state("last_sync"), "activities": len(acts), "runs": len(runs),
+            "last_sync": store.get_state("last_sync"), "last_sync_attempt": store.get_state("last_sync_attempt"),
+            "last_sync_error": store.get_state("last_sync_error") or None, "activities": len(acts), "runs": len(runs),
             "runs_with_streams": sum(1 for r in runs if r["has_fit"]),
             "first_activity": min((a["day"] for a in acts), default=None) and min(a["day"] for a in acts).isoformat(),
             "daily_metrics": len(store.metric_catalog()), "fit_status": fit_status,

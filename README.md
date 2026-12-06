@@ -4,7 +4,9 @@ A local dashboard for your own Garmin data: training load, running fitness and
 performance, per-run breakdowns, and sleep/recovery biomarkers with insights.
 
 Data comes from Garmin's official **Personal API** (opened October 2026), is
-stored on this PC only, and is served to your browser from `127.0.0.1`.
+stored on this PC only, and is served to your browser from `127.0.0.1`. The one
+exception is the optional Ask tab, which sends your question and the data needed to
+answer it to Claude.
 
 ## Setup (once)
 
@@ -119,6 +121,23 @@ not already running. Close that window to stop the server.
 - **Per-exercise units**: weights are stored in kg, but each exercise remembers
   the unit it is entered in (lb / kg switch on the exercise in the app and the
   dashboard form). Lat pulldown and ab crunch default to kg.
+
+- **Ask** (Ask tab): ask questions about your data in plain language and get
+  answers from Claude, on your own Claude plan. It runs the installed, unmodified
+  [Claude Code](https://claude.com/claude-code) program, so install it and run
+  `claude` once in a terminal to sign in; usage counts against your plan and no API
+  key is involved. For each question the dashboard refreshes a snapshot of your data
+  in `ask\` in the data folder: a read-only SQLite database (runs, daily health,
+  training load, weeks, personal bests, the study's fitness index, lifts, the daily
+  log), the summaries the dashboard has already computed, and a README describing
+  them. Claude can read only that folder and query the database through a read-only
+  SQL tool (`gdash/ask_mcp.py`). It has no shell, no file editing and no web access,
+  and none of your other Claude Code settings, plugins or hooks are loaded. Each
+  answer shows the queries it ran. **Your question and the data Claude reads to
+  answer it are sent to Anthropic**; the rest of the dashboard stays on this PC.
+  One question runs at a time, with a 5-minute limit. `GDASH_ASK_MODEL` changes the
+  model (default `claude-opus-5-5`) and `GDASH_CLAUDE` points to a specific
+  `claude.exe`. Code: `gdash/ask.py`, `web/ask.js`.
 
 The plan and experiments are stored as `plan.json` and `experiments.json`, and
 the weather cache as `weather.json`, all in the data folder.

@@ -13,6 +13,8 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Iterator
 
+import requests
+
 from . import config, fit, runmetrics
 from .api import ApiError, GarminClient, RateLimited
 from .store import Store
@@ -184,6 +186,8 @@ def sync_profile(client: GarminClient, store: Store, log: Callable[[str], None])
         try:
             body = client.get(path)
         except ApiError as exc:
+            if config.TOKEN_PATH in exc.url:
+                raise                       # no token means nothing else will work either
             log(f"  {name}: skipped ({exc.status})")
             continue
         if body is not None:
@@ -352,6 +356,18 @@ def reprocess(store: Store, log: Callable[[str], None]) -> None:
     log(f"reprocessed {done} activity files and all stored daily data")
 
 
+def describe_failure(exc: BaseException) -> str:
+    """One readable line for the dashboard, without the HTML error pages Garmin sometimes sends."""
+    if isinstance(exc, ApiError):
+        if config.TOKEN_PATH in exc.url:
+            return (f"Garmin answered HTTP {exc.status} when asked for an access token for your API key"
+                    + (" (the key was refused)" if exc.status in (401, 403) else ""))
+        return f"Garmin answered HTTP {exc.status} for {exc.url.replace(config.BASE_URL, '')}"
+    if isinstance(exc, requests.RequestException):
+        return f"Could not reach Garmin ({type(exc).__name__})"
+    return str(exc) or type(exc).__name__
+
+
 def run_sync(store: Store, *, since: date | None = None, detail_days: int = 45,
              fit_which: str = "all", fit_limit: int | None = None, full: bool = False,
              log: Callable[[str], None] = print) -> bool:
@@ -363,6 +379,7 @@ def run_sync(store: Store, *, since: date | None = None, detail_days: int = 45,
         )
     client = GarminClient(key)
     today = date.today()
+    finished, problem = False, ""
     try:
         log("profile and heart-rate zones")
         sync_profile(client, store, log)
@@ -377,13 +394,23 @@ def run_sync(store: Store, *, since: date | None = None, detail_days: int = 45,
         if fit_which == "all":
             log("other activity files")
             sync_fit(client, store, log, which="all", limit=fit_limit)
+        finished = True
     except RateLimited:
+        problem = "Garmin's rate limit stopped it part-way; the next sync continues"
         store.commit()
         log("Garmin rate limit reached. Everything fetched so far is saved; "
             "run sync again later and it will continue where it stopped.")
         return False
+    except BaseException as exc:
+        problem = describe_failure(exc)
+        raise
     finally:
-        store.set_state("last_sync", datetime.now().isoformat(timespec="seconds"))
+        # last_sync means "data is current as of", so only a sync that got to the end moves it
+        now = datetime.now().isoformat(timespec="seconds")
+        store.set_state("last_sync_attempt", now)
+        if finished:
+            store.set_state("last_sync", now)
+        store.set_state("last_sync_error", problem)
         store.set_state("last_sync_requests", str(client.request_count))
         store.commit()
     log(f"done ({client.request_count} requests)")

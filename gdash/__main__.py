@@ -164,7 +164,9 @@ def cmd_status(args) -> None:
         for a in acts:
             statuses[a["fit_status"].split(":")[0]] = statuses.get(a["fit_status"].split(":")[0], 0) + 1
         days = store.db.execute("SELECT MIN(date), MAX(date), COUNT(DISTINCT date) FROM daily").fetchone()
-        print("last sync   :", store.get_state("last_sync"))
+        print("last sync   :", store.get_state("last_sync"), "(last finished)")
+        if store.get_state("last_sync_error"):
+            print("sync failing:", store.get_state("last_sync_error"), "- last tried", store.get_state("last_sync_attempt"))
         print("activities  :", len(acts), statuses)
         print("daily data  :", f"{days[2]} days, {days[0]} to {days[1]}",
               f"({len(store.metric_catalog())} distinct metrics)")

@@ -1,7 +1,8 @@
-/* Garmin dashboard front end. All data comes from the local server; nothing leaves the machine. */
+/* Garmin dashboard front end. All data comes from the local server. Nothing leaves the machine,
+   except what you choose to send to Claude from the Ask tab (ask.js). */
 "use strict";
 
-const TABS = [["overview", "Overview"], ["analysis", "Analysis"], ["running", "Running"], ["strength", "Strength"], ["runs", "Runs"], ["health", "Health"], ["explore", "Explore"]];
+const TABS = [["overview", "Overview"], ["analysis", "Analysis"], ["running", "Running"], ["strength", "Strength"], ["runs", "Runs"], ["health", "Health"], ["explore", "Explore"], ["ask", "Ask"]];
 const RANGES = [[90, "3M"], [182, "6M"], [365, "1Y"], [730, "2Y"], [0, "All"]];
 const MILE = 1609.344;
 
@@ -851,7 +852,7 @@ function render() {
   document.querySelectorAll("#units button").forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.v === "km") === state.km)));
   if (!DATA) { root.append(h("div", { class: "card empty" }, "Loading…")); return; }
   if (!DATA.meta.activities && !Object.keys(DATA.health).length) { onboarding(root); return; }
-  ({ overview: viewOverview, analysis: viewAnalysis, running: viewRunning, strength: viewStrength, runs: viewRuns, health: viewHealth, explore: viewExplore })[state.tab](root);
+  ({ overview: viewOverview, analysis: viewAnalysis, running: viewRunning, strength: viewStrength, runs: viewRuns, health: viewHealth, explore: viewExplore, ask: viewAsk })[state.tab](root);
 }
 
 function onboarding(root) {
@@ -865,6 +866,42 @@ function onboarding(root) {
     h("p", { class: "note" }, "To look around first, stop the server and start it with: python -m gdash serve --demo")));
 }
 
+// Top-left status: when the PC last pulled from Garmin, and when Lift Log last synced with the PC.
+function whenLabel(d) {
+  const day = (x) => x.toDateString(), t = d.toTimeString().slice(0, 5);   // local calendar day
+  const today = new Date(), y = new Date(Date.now() - 864e5);
+  if (day(d) === day(today)) return `today ${t}`;
+  if (day(d) === day(y)) return `yesterday ${t}`;
+  return `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${t}`;
+}
+async function syncInfo(m) {
+  const el = document.getElementById("sync-info");
+  if (m.demo) { el.textContent = "Demo data"; return; }
+  const keep = (s) => s.replace(/ /g, " ");   // each part wraps as a whole on a phone
+  const failing = !!m.last_sync_error;
+  const garmin = h("span", { class: failing ? "sync-bad" : "" },
+    keep((m.last_sync ? `Garmin ${whenLabel(new Date(m.last_sync))}` : "Garmin: not synced yet") + (failing ? " (failing)" : "")));
+  el.replaceChildren(garmin);
+  el.title = "Garmin: when this PC last finished a download from Garmin Connect (your watch syncs to Garmin separately).";
+  try {
+    const info = await (await fetch("/api/phone")).json();
+    const seen = Math.max(0, ...(info.devices || []).map((d) => d.last_seen || 0));
+    if (!(info.devices || []).length) return;
+    el.append(" · ", keep("Phone " + (seen ? whenLabel(new Date(seen * 1000)) : "never")));
+    el.title += " Phone: when Lift Log last synced with this PC.";
+  } catch { /* phone service off: show Garmin only */ }
+}
+
+function syncProblem(m) {
+  if (m.demo || !m.last_sync_error) return null;
+  const tried = m.last_sync_attempt ? ` (last tried ${whenLabel(new Date(m.last_sync_attempt))})` : "";
+  const asOf = m.last_sync ? ` Everything here is as of ${whenLabel(new Date(m.last_sync))}.` : "";
+  const token = /access token/.test(m.last_sync_error)
+    ? " If this lasts more than a day, check your key at connect.garmin.com/app/settings/personalApiToken; if it has expired or looks wrong, create a new one and save it over the old key file."
+    : "";
+  return `Garmin sync is failing${tried}: ${m.last_sync_error}.${asOf}${token}`;
+}
+
 async function load() {
   ANALYSIS = null;   // re-read the study whenever the data is reloaded
   try { DATA = await (await fetch("/api/dashboard")).json(); }
@@ -872,8 +909,9 @@ async function load() {
   if (DATA.error) { document.getElementById("view").replaceChildren(h("div", { class: "card empty" }, `Server error: ${DATA.error}`)); return; }
   const m = DATA.meta, banner = document.getElementById("banner");
   if (saved("units", null) == null && m.statute) state.km = false;   // follow the Garmin account's unit system
-  document.getElementById("sync-info").textContent = m.demo ? "Demo data" : m.last_sync ? `Synced ${m.last_sync.replace("T", " ").slice(0, 16)}` : "Not synced yet";
-  const msgs = [];
+  syncInfo(m);
+  const msgs = [], problem = syncProblem(m);
+  if (problem) msgs.push(problem);
   if (m.demo) msgs.push("DEMO DATA. Every number on this page is simulated, not yours. Run a real sync and start the server without --demo to see your own.");
   else {
     const missing = m.runs - m.runs_with_streams;
@@ -889,7 +927,11 @@ async function pollSync() {
   const s = await (await fetch("/api/sync")).json();
   if (s.running) { btn.disabled = true; btn.textContent = "Syncing…"; info.textContent = s.log[s.log.length - 1] || "Starting…"; setTimeout(pollSync, 2000); return; }
   btn.disabled = false; btn.textContent = "Sync now";
-  if (s.ok === false) { const b = document.getElementById("banner"); await load(); b.hidden = false; b.textContent = s.log[s.log.length - 1] || "Sync failed."; }
+  if (s.ok === false) {
+    await load();   // the stored failure reason (if any) becomes the banner
+    const b = document.getElementById("banner");
+    if (!syncProblem(DATA.meta || {})) { b.hidden = false; b.textContent = s.log[s.log.length - 1] || "Sync failed."; }
+  }
   else if (s.ok === true) await load();
 }
 

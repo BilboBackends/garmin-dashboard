@@ -414,7 +414,189 @@ def test_phone_sync_and_pairing() -> None:
     print("ok  phone sync: two-way merge with last-write-wins and deletions; pairing codes and keys; LAN listener exposes only its routes")
 
 
+def test_failed_sync_keeps_last_success() -> None:
+    from gdash import api, config, sync
+
+    class Resp:
+        def __init__(self, status: int) -> None:
+            self.status_code, self.ok, self.text, self.headers = status, status < 400, "", {}
+
+    calls: list[int] = []
+    store = Store(config.db_path())
+    store.set_state("last_sync", "2026-12-02T09:00:31")
+    real_key, real_post, real_sleep = config.read_api_key, api.requests.Session.post, api.time.sleep
+    config.read_api_key = lambda: "test-key"
+    api.time.sleep = lambda s: None
+    try:
+        api.requests.Session.post = lambda self, *a, **k: (calls.append(1), Resp(500))[1]
+        config.token_cache_path().unlink(missing_ok=True)
+        try:
+            sync.run_sync(store, log=lambda line: None)
+            raise AssertionError("sync should have failed")
+        except api.ApiError as exc:
+            assert exc.status == 500
+        assert len(calls) == 3, calls                                      # token request tried 3 times, then gives up
+        assert store.get_state("last_sync") == "2026-12-02T09:00:31"     # a failed sync does not look like a sync
+        assert "access token" in store.get_state("last_sync_error")
+        assert store.get_state("last_sync_attempt") > "2026-12-02"
+        calls.clear()
+        api.requests.Session.post = lambda self, *a, **k: (calls.append(1), Resp(401))[1]
+        with contextlib.suppress(api.ApiError):
+            sync.run_sync(store, log=lambda line: None)
+        assert len(calls) == 1 and "refused" in store.get_state("last_sync_error")   # a refused key is not retried
+    finally:
+        config.read_api_key, api.requests.Session.post, api.time.sleep = real_key, real_post, real_sleep
+        store.close()
+    print("ok  sync status: a failed sync keeps the last successful time, records why, retries token 5xx only")
+
+
+def test_ask_tab() -> None:
+    import io
+    import json
+    import sqlite3
+    import subprocess
+    from gdash import ask, ask_mcp
+
+    # --- the snapshot Claude reads
+    out = Path(TMP) / "ask-test"
+    D = {
+        "meta": {"today": "2026-12-06", "last_sync": "2026-12-06T09:00:00", "runs": 2, "first_activity": "2026-11-01"},
+        "runs": [{"id": 1, "date": "2026-12-05T07:00:00", "name": "Long", "type": "running", "dist": 16093.44, "moving_s": 6000,
+                  "avg_v": 2.68224, "gap_v": 2.7, "avg_hr": 145, "peak_hr": 170, "zones": [60, 600, 4800, 540, 0], "dom": [5000, 900, 100],
+                  "steady": True, "ascent": 100.0},
+                 {"id": 2, "date": "2026-12-03T07:00:00", "name": "Easy", "type": "running", "dist": 8046.72, "moving_s": 3000,
+                  "avg_v": 2.68224, "gap_v": 2.68, "avg_hr": 140, "peak_hr": 150}],
+        "health": {"rhr": {"label": "Resting heart rate", "unit": "bpm", "dates": ["2026-12-05", "2026-12-06"], "values": [55, 60]},
+                   "weight": {"label": "Weight", "unit": "kg", "dates": ["2026-12-06"], "values": [70.0]},
+                   "sleep_start": {"label": "Bedtime", "unit": "clock", "dates": ["2026-12-06"], "values": [25.25]}},
+        "load": {"days": ["2026-12-05", "2026-12-06"], "load": [200, 0], "ctl": [50, 48], "atl": [60, 52], "tsb": [-10, -4], "acwr": [1.2, 1.1]},
+        "weeks": [{"week": "2026-11-30", "dist": 24140.16, "time": 9000, "runs": 2, "ascent": 100, "long": 16093.44, "zones": [0] * 5,
+                   "load": 300, "run_load": 300, "other_time": 0}],
+        "best": {"table": [{"label": "5k", "m": 5000, "all": {"secs": 1500, "date": "2021-01-01", "id": 9}, "y1": {}, "d90": {}}]},
+        "recovery": [{"date": "2026-12-06", "score": 40, "parts": {"rhr": -1.0}}],
+        "fitness": {"garmin_vo2": [["2026-12-01", 50.0]], "vdot_now": 45, "predictions": [], "critical": {"cs": 3.5, "points": [1, 2]}},
+        "insights": [{"title": "x"}], "correlations": [], "athlete": {"lt2": 170}, "others": [],
+    }
+    A = {"fitness": {"ref_hr": 150, "dates": ["2026-11-30"], "v": [2.8], "v_uncorrected": [2.79], "runs": [["2026-12-05", 2.77, 1]],
+                     "now": {"v": 2.8}}, "training_daily": {"start": "2026-12-05", "km": [16.1, 0], "mod_h": [0.2, 0], "hard_h": [0, 0],
+                                                             "vfast_min": [0, 0]}, "recommendations": [{"title": "Run more"}]}
+    S = {"workouts": [{"id": 1, "date": "2026-12-04", "rpe": 8, "duration_min": 50, "notes": "",
+                       "exercises": [{"name": "Squat", "unit": "lb", "sets": [{"weight_kg": 100.0, "reps": 5}, {"weight_kg": 100.0, "reps": 20}]}]}],
+         "days": [{"date": "2026-12-05", "night_out": True, "weight_kg": 70.0}]}
+    ask.write_snapshot(out, D, S, {"prs": [], "templates": [1]}, A, {"plan": None}, {"experiments": []})
+    db = sqlite3.connect(out / "data.db")
+    run = db.execute("SELECT distance_mi, pace_min_per_mi, z3_min, below_lt1_min, steady FROM runs WHERE id = 1").fetchone()
+    assert abs(run[0] - 10.0) < 0.01 and abs(run[1] - 10.0) < 0.01 and run[2] == 80.0 and run[3] == 83.3 and run[4] == 1, run
+    assert db.execute("SELECT rhr, weight_kg, weight_lb, sleep_start FROM daily_health WHERE day='2026-12-06'").fetchone() == (60, 70.0, 154.3, 25.25)
+    assert db.execute("SELECT e1rm_kg, e1rm_lb FROM lift_sets ORDER BY set_no").fetchall() == [(116.7, 257.3), (None, None)]  # Epley only for 1-12 reps
+    assert db.execute("SELECT night_out, body_weight_lb FROM day_log").fetchone() == (1, 154.3)
+    assert db.execute("SELECT run_mi FROM training_daily WHERE day='2026-12-05'").fetchone()[0] == 10.004
+    assert db.execute("SELECT pace_min_per_mi FROM fitness_weekly").fetchone()[0] == round(1609.344 / 2.8 / 60, 3)
+    db.close()
+    assert "templates" not in json.loads((out / "strength_summary.json").read_text())
+    assert "points" not in json.loads((out / "overview.json").read_text())["critical_speed"]
+    assert "training_daily" not in json.loads((out / "study.json").read_text())
+    assert "sleep_start" in (out / "README.md").read_text(encoding="utf-8")
+
+    # --- the SQL tool is read-only
+    con = ask_mcp.connect(str(out / "data.db"))
+    assert ask_mcp.run_query(con, "SELECT COUNT(*) n FROM runs")["rows"] == [[2]]
+    for bad in ("DELETE FROM runs", "UPDATE runs SET name='x'", "ATTACH DATABASE 'x.db' AS x", "PRAGMA writable_schema=1",
+                "SELECT 1; DROP TABLE runs", "SELECT * FROM pragma_table_info('runs')"):
+        with contextlib.suppress(ValueError, sqlite3.Error):
+            ask_mcp.run_query(con, bad)
+            raise AssertionError(f"allowed: {bad}")
+    assert sqlite3.connect(out / "data.db").execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 2
+    reply = ask_mcp.handle(con, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+    assert reply["result"]["protocolVersion"] == "2025-03-26" and "tools" in reply["result"]["capabilities"]
+    assert ask_mcp.handle(con, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    r = ask_mcp.handle(con, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": "DROP TABLE runs"}}})
+    assert r["result"]["isError"] is True
+    con.close()
+
+    # --- the command line: read-only tools, our SQL tool, none of the user's settings; question never in argv
+    cmd = ask.command("claude.exe", model="m", system="S", mcp_config=out / "mcp.json")
+    joined = " ".join(cmd)
+    assert cmd[cmd.index("--tools") + 1] == "Read,Grep,Glob" and cmd[cmd.index("--allowedTools") + 1] == ask.SQL_TOOL
+    assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk" and cmd[cmd.index("--setting-sources") + 1] == "project"
+    assert "--strict-mcp-config" in cmd and "Bash" not in joined and "--bare" not in cmd   # bare mode would ignore the Claude plan login
+    assert ask.command("c", model="m", system="S", mcp_config=out / "mcp.json", resume="abc")[-2:] == ["--resume", "abc"]
+
+    # --- Claude's stream -> page events (with a fake claude process)
+    lines = [
+        {"type": "system", "subtype": "init", "session_id": "11111111-2222-3333-4444-555555555555"},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": ask.SQL_TOOL, "input": {"query": "SELECT 1"}}]}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "You ran "}}},
+        {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "10 mi."}}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "You ran 10 mi."}]}},    # already streamed: not repeated
+        {"type": "result", "subtype": "success", "is_error": False, "result": "You ran 10 mi.", "session_id": "11111111-2222-3333-4444-555555555555"},
+    ]
+    seen: dict = {}
+
+    class FakeProc:
+        def __init__(self, cmd, **kw):
+            seen.update(cmd=cmd, env=kw["env"], cwd=kw["cwd"])
+            self.stdin = io.BytesIO()
+            self.stdin.close = lambda: seen.update(question=self.stdin.getvalue().decode())
+            self.stdout = [json.dumps(x).encode() + b"\n" for x in lines]
+            self.stderr = []
+            self.returncode = 0
+
+        def wait(self, timeout=None): return 0
+        def poll(self): return 0
+        def kill(self): pass
+
+    real_popen = subprocess.Popen
+    os.environ["ANTHROPIC_API_KEY"] = "sk-should-not-be-used"
+    subprocess.Popen = FakeProc
+    try:
+        events = list(ask.run("claude.exe", out, "How far did I run?", units="mi", today="2026-12-06", last_sync=None))
+    finally:
+        subprocess.Popen = real_popen
+        del os.environ["ANTHROPIC_API_KEY"]
+    assert "ANTHROPIC_API_KEY" not in seen["env"]                         # the Claude plan login is used, not an API key
+    assert seen["question"] == "How far did I run?" and "How far did I run?" not in " ".join(seen["cmd"])
+    assert [e["type"] for e in events] == ["step", "text", "text", "done"], events
+    assert events[0]["detail"] == "SELECT 1" and events[-1] == {"type": "done", "session_id": "11111111-2222-3333-4444-555555555555", "error": None}
+    cfg = json.loads((out / "mcp.json").read_text())["mcpServers"][ask.SERVER]
+    assert cfg["args"][0].endswith("ask_mcp.py") and cfg["args"][1].endswith("data.db")
+
+    tr = ask.Translator()       # an error: Claude Code's synthetic notice is skipped, the result carries the message
+    evs = tr.feed({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Not logged in"}]}})
+    evs += tr.feed({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in · Please run /login"})
+    assert evs == [{"type": "done", "session_id": None, "error": "Not logged in · Please run /login"}]
+    assert "run `claude`" in ask.friendly_error("Not logged in · Please run /login")
+    assert ask.SESSION_RE.match("11111111-2222-3333-4444-555555555555") and not ask.SESSION_RE.match("../../x")
+
+    # --- on Windows only a real claude.exe is ever run (never a .cmd wrapper)
+    if os.name == "nt":
+        import shutil
+        fake = Path(TMP) / "npmbin"
+        fake.mkdir(exist_ok=True)
+        (fake / "claude.cmd").write_text("@echo off\n")
+        real_which, saved = shutil.which, {k: os.environ.get(k) for k in ("APPDATA", "USERPROFILE", "GDASH_CLAUDE")}
+        shutil.which = lambda name: str(fake / "claude.cmd")
+        os.environ.update(APPDATA=str(fake), USERPROFILE=str(fake))
+        os.environ.pop("GDASH_CLAUDE", None)
+        try:
+            assert ask.find_claude() is None
+            exe = fake / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"")
+            assert ask.find_claude() == str(exe)
+        finally:
+            shutil.which = real_which
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    print("ok  ask tab: snapshot tables and units, read-only SQL tool, locked-down claude command, stream translation, plan login")
+
+
 if __name__ == "__main__":
+    test_ask_tab()
+    test_failed_sync_keeps_last_success()
     test_weather_places_and_lookup()
     test_fitness_recovers_heat_effect()
     test_experiment_evaluation()

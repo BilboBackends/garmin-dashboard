@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 
 from datetime import date, timedelta
 
-from . import analytics, config, experiments, phone, plan, strength
+from . import analytics, ask, config, experiments, phone, plan, strength
 from .store import Store
 
 
@@ -27,6 +27,7 @@ class App:
         self.sync_state = {"running": False, "log": [], "ok": None}
         self.pairing = phone.Pairing(db_path.parent, demo)
         self.phone_service: phone.PhoneService | None = None
+        self.ask_busy = threading.Lock()      # one question at a time
 
     def dashboard(self) -> bytes:
         with self.lock:
@@ -187,6 +188,26 @@ class App:
             plan.save(plan.path(self.db_path.parent, self.demo), None if body.get("clear") else plan.validate(body))
         return self.plan()
 
+    # ---- Ask tab (Claude Code on your own plan; see ask.py) ----
+    def ask_info(self) -> dict:
+        exe = ask.find_claude()
+        return {"available": bool(exe), "model": ask.MODEL, "demo": self.demo,
+                "reason": None if exe else "Claude Code isn't installed for this Windows account."}
+
+    def ask_snapshot(self) -> Path:
+        """Write the data Claude reads, unless nothing has changed since the last time."""
+        data_dir = self.db_path.parent
+        out = ask.folder(data_dir, self.demo)
+        sources = [self.db_path, strength.path(data_dir, self.demo), data_dir / "analysis.json",
+                   plan.path(data_dir, self.demo), experiments.path(data_dir, self.demo)]
+        stamp, stamp_file = ask.snapshot_stamp(sources), out / "stamp.txt"
+        if (out / "data.db").exists() and stamp_file.exists() and stamp_file.read_text(encoding="utf-8") == stamp:
+            return out
+        ask.write_snapshot(out, json.loads(self.dashboard()), strength.load(strength.path(data_dir, self.demo)),
+                           self.strength(), self._analysis(), self.plan(), self.experiments())
+        stamp_file.write_text(stamp, encoding="utf-8")
+        return out
+
 
 def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
     web_root = config.WEB_DIR.resolve()
@@ -257,6 +278,8 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                     self._json(app.strength())
                 elif url.path == "/api/phone":
                     self._json(app.phone_info())
+                elif url.path == "/api/ask":
+                    self._json(app.ask_info())
                 elif url.path == "/api/strength.csv":
                     body = app.strength_csv()
                     self.send_response(200)
@@ -290,6 +313,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
             if route == "/api/sync":
                 self._json({"started": app.start_sync(), "demo": app.demo})
                 return
+            if route == "/api/ask":
+                self._ask()
+                return
             if route not in ("/api/experiments", "/api/plan", "/api/strength", "/api/phone"):
                 self._json({"error": "not found"}, 404)
                 return
@@ -310,6 +336,64 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 self._json({"error": str(exc) or type(exc).__name__}, 400)
             except Exception as exc:
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+
+        def _ask(self) -> None:
+            """Stream Claude's answer as one JSON object per line (see ask.Translator for the events)."""
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                self._json({"error": "expected application/json"}, 415)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 50_000:
+                    raise ValueError("request too large")
+                body = json.loads(self.rfile.read(length) or b"{}")
+                question = str(body.get("question") or "").strip()
+                session = body.get("session_id") or None
+                if not question or len(question) > ask.MAX_QUESTION:
+                    raise ValueError(f"Ask a question of up to {ask.MAX_QUESTION} characters.")
+                if session is not None and not ask.SESSION_RE.match(str(session)):
+                    raise ValueError("bad session id")
+                units = "km" if body.get("units") == "km" else "mi"
+            except (ValueError, TypeError, AttributeError) as exc:
+                self._json({"error": str(exc)}, 400)
+                return
+            exe = ask.find_claude()
+            if not exe:
+                self._json({"error": app.ask_info()["reason"]}, 503)
+                return
+            if not app.ask_busy.acquire(blocking=False):
+                self._json({"error": "Still answering the last question."}, 409)
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+
+                def send(item: dict) -> None:
+                    self.wfile.write((json.dumps(item) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+                send({"type": "status", "text": "Getting your data ready…"})
+                try:
+                    out = app.ask_snapshot()
+                except Exception as exc:
+                    send({"type": "done", "session_id": session, "error": f"Could not prepare the data: {type(exc).__name__}: {exc}"})
+                    return
+                meta = json.loads(app.dashboard()).get("meta") or {}
+                send({"type": "status", "text": "Asking Claude…"})
+                answer = ask.run(exe, out, question, units=units, today=date.today().isoformat(),
+                                 last_sync=meta.get("last_sync"), resume=session)
+                try:
+                    for item in answer:
+                        send(item)
+                finally:
+                    answer.close()          # stops Claude if the page went away
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            finally:
+                app.ask_busy.release()
 
         def _static(self, path: str) -> None:
             rel = "index.html" if path in ("", "/") else path.lstrip("/")

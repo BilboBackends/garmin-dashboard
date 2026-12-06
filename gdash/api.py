@@ -63,11 +63,22 @@ class GarminClient:
 
     def _fetch_token(self) -> str:
         url = config.BASE_URL + config.TOKEN_PATH
-        resp = self._session.post(
-            url,
-            headers={"Accept": "*/*", "Authorization": f"ApiKey {self._key}"},
-            timeout=self._timeout,
-        )
+        # A server error here is usually brief; retry twice, gently. A refused key (4xx) is not retried.
+        for pause in (5, 15, None):
+            try:
+                resp = self._session.post(
+                    url,
+                    headers={"Accept": "*/*", "Authorization": f"ApiKey {self._key}"},
+                    timeout=self._timeout,
+                )
+            except requests.RequestException:
+                if pause is None:
+                    raise
+                time.sleep(pause)
+                continue
+            if resp.status_code < 500 or pause is None:
+                break
+            time.sleep(pause)
         if not resp.ok:
             raise ApiError(resp.status_code, url, resp.text)
         token = resp.text.strip()
